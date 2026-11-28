@@ -1,0 +1,6 @@
+{
+  "name": "CIMES Conecta 360 — Orquestrador OCI PMAE/SUS",
+  "description": "Plataforma institucional de regulação, credenciamento Lei 14.133/2021, APAC Série 7 (Mód. 11), arquivo magnético SIA e prestação de contas FNS/TCU para Ofertas de Cuidados Integrados (OCI).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

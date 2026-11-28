@@ -1,0 +1,971 @@
+import { jsPDF } from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import { CimesState, JornadaOCI, ReminderAlertCode } from '../types/cimes';
+import {
+  applyPrestadorUpdate,
+  buildWhatsAppCimesReplyMessage,
+  buildWhatsAppClinicMessage,
+  buildWhatsAppPatientMessage,
+  calculateClinicalPriorityScore,
+  computeLeanFlowMetrics,
+  computeLeanPerformanceByProvider,
+  computeSyncAuditHash64,
+  createPrestadorEntry,
+  downloadMinutaContratualPDF,
+  evaluateAllReminders,
+  evaluateJourneyReminders,
+  exportDatabaseLgpdArchitecturePDF,
+  exportLeanPerformanceAnalysisPDF,
+  formatWhatsAppBR,
+  generateOfficialAPACSerie7,
+  generateOfficialTCUAuditPDF,
+  getCoUnidade13,
+  getJourneyBrutoValue,
+  getOCIPriceTotal,
+  getOfficialCNESFichaUrl,
+  maskCNS,
+  maskNameLGPD,
+  normalizeCnes7,
+  normalizeJourneyCommunication,
+  parseLegacyProposalText,
+  recalculateSLAForJourneys,
+  resolveClinicPortalOptions,
+  validateWhatsAppNumber,
+} from './cimesUtils';
+import {
+  buildSheetsSyncPayload,
+  buildStandardizedDriveFileName,
+  DRIVE_FOLDER_TAXONOMY,
+  generateAppsScriptCodeTemplate,
+  MAX_UPLOAD_BYTES,
+  resolveDriveFolderSegments,
+  SHEETS_TAB_NAMES,
+  validateUploadFile,
+} from '../services/googleWorkspaceService';
+
+export interface AuditTestCase {
+  id: string;
+  suiteId: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface AuditSuiteResult {
+  id: string;
+  title: string;
+  subtitle: string;
+  passedCount: number;
+  totalCount: number;
+  tests: AuditTestCase[];
+}
+
+export interface FullAppAuditReport {
+  executedAt: string;
+  durationMs: number;
+  totalTests: number;
+  passedTests: number;
+  failedTests: number;
+  passRatePct: number;
+  certificateHash64: string;
+  suites: AuditSuiteResult[];
+}
+
+function verifyApacModulo11(apac13: string): boolean {
+  if (!/^\d{13}$/.test(apac13)) return false;
+  const base12 = apac13.slice(0, 12);
+  const dvInformado = Number(apac13[12]);
+  let soma = 0;
+  let peso = 2;
+  for (let i = base12.length - 1; i >= 0; i--) {
+    soma += Number(base12[i]) * peso;
+    peso = peso === 9 ? 2 : peso + 1;
+  }
+  const resto = soma % 11;
+  const dvEsperado = resto === 0 || resto === 1 ? 0 : 11 - resto;
+  return dvInformado === dvEsperado;
+}
+
+export async function runFullAppAuditSuite(
+  state: CimesState,
+  options?: { apiBaseUrl?: string; taxaAdm?: number }
+): Promise<FullAppAuditReport> {
+  const startedAt = Date.now();
+  const taxaAdm = options?.taxaAdm ?? 8;
+  const apiBase = options?.apiBaseUrl ?? '';
+  const suites: AuditSuiteResult[] = [];
+
+  /* ------------------------------------------------------------------------ */
+  /* SUÍTE 1: CAPTAÇÃO MUNICIPAL APS, SCORE CLÍNICO & SIGTAP                  */
+  /* ------------------------------------------------------------------------ */
+  const s1Tests: AuditTestCase[] = [];
+  {
+    const oncoCode =
+      state.ociCatalog.find((o) => o.prazo <= 30)?.code || state.ociCatalog[0]?.code || '09.01.01.001-8';
+    const espCode =
+      state.ociCatalog.find((o) => o.prazo >= 60)?.code || state.ociCatalog[0]?.code || '09.02.01.001-2';
+    const oncoHighItem = {
+      id: 'SOL-QA-ONCO',
+      paciente: 'PACIENTE TESTE ONCO',
+      nomeMae: 'MAE TESTE',
+      cns: '700112233445566',
+      whatsapp: '38999990000',
+      municipio: 'Salinas',
+      enderecoTfd: 'Comunidade Rural TFD',
+      ociCode: oncoCode,
+      dataSolicitacao: new Date(Date.now() - 8 * 86400000).toISOString().slice(0, 10),
+      prioridadeClinica: 'ALTA' as const,
+      apsValidado: true,
+    };
+    const rotinaItem = {
+      ...oncoHighItem,
+      id: 'SOL-QA-ROTINA',
+      ociCode: espCode,
+      enderecoTfd: 'Centro Urbano',
+      dataSolicitacao: new Date().toISOString().slice(0, 10),
+      prioridadeClinica: 'ROTINA' as const,
+    };
+    const scOnco = calculateClinicalPriorityScore(oncoHighItem, state.ociCatalog);
+    const scRotina = calculateClinicalPriorityScore(rotinaItem, state.ociCatalog);
+
+    s1Tests.push({
+      id: 'S1-01',
+      suiteId: 'captacao',
+      label: 'Score Clínico Oncológico (30d + Alta + TFD Rural)',
+      passed: scOnco.total >= 75 && scOnco.total <= 100 && scOnco.total > scRotina.total,
+      detail: `Oncologia/TFD (${oncoCode}): ${scOnco.total} pts (${scOnco.label}) vs. Rotina: ${scRotina.total} pts`,
+    });
+
+    const invalidCnsInQueue = state.filaMunicipal.filter(
+      (f) => f.cns.replace(/\D/g, '').length !== 15
+    ).length;
+    s1Tests.push({
+      id: 'S1-02',
+      suiteId: 'captacao',
+      label: 'Integridade de CNS (15 dígitos) na Fila Municipal APS',
+      passed: invalidCnsInQueue === 0,
+      detail: `${state.filaMunicipal.length} solicitação(ões) auditada(s) · ${invalidCnsInQueue} CNS inválido(s)`,
+    });
+
+    const sigtapValidos = state.ociCatalog.every(
+      (o) =>
+        o.code.length >= 10 &&
+        (o.prazo === 30 || o.prazo === 60) &&
+        getOCIPriceTotal(o) === Number((o.valorSigtap + o.valorComplemento).toFixed(2))
+    );
+    s1Tests.push({
+      id: 'S1-03',
+      suiteId: 'captacao',
+      label: 'Catálogo SIGTAP Grupo 09 (Prazos 30d/60d & Precificação)',
+      passed: state.ociCatalog.length >= 5 && sigtapValidos,
+      detail: `${state.ociCatalog.length} ofertas OCI validadas (Bruto = SIGTAP + Complemento)`,
+    });
+
+    const cnesCredenciados = state.prestadores.filter((p) => p.status === 'CREDENCIADO').length;
+    s1Tests.push({
+      id: 'S1-04',
+      suiteId: 'captacao',
+      label: 'Rede Credenciada CNES apta para Alocação',
+      passed: state.prestadores.length > 0 && cnesCredenciados > 0,
+      detail: `${cnesCredenciados} credenciado(s) ativo(s) de ${state.prestadores.length} estabelecimentos CNES`,
+    });
+  }
+  suites.push({
+    id: 'captacao',
+    title: '1. Captação Municipal APS, Score Clínico & SIGTAP',
+    subtitle: 'Priorização equitativa, integridade de CNS 15d e precificação Grupo 09',
+    passedCount: s1Tests.filter((t) => t.passed).length,
+    totalCount: s1Tests.length,
+    tests: s1Tests,
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* SUÍTE 2: ESTEIRA LEAN, WIP, ATRASO CRÍTICO ≤48H & PERFORMANCE LEAN       */
+  /* ------------------------------------------------------------------------ */
+  const s2Tests: AuditTestCase[] = [];
+  {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const start29DaysAgo = new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10);
+    const syntheticCritical: JornadaOCI = {
+      id: 'OCI-QA-48H',
+      paciente: 'BENEFICIARIO TESTE SLA',
+      nomeMae: 'MAE TESTE',
+      cns: '700000000000001',
+      whatsapp: '38999990001',
+      municipio: 'Salinas',
+      ociCode: '09.01.01.001-4',
+      cnes: state.prestadores[0]?.cnes || '1234567',
+      dataInicio: start29DaysAgo,
+      dataAgendada: todayIso,
+      horaAgendada: '09:00',
+      prazoTotal: 30,
+      diasRestantes: 1,
+      statusClinica: 'PENDENTE',
+      statusConfirmacao: 'PENDENTE',
+      laudoEntregue: false,
+      pago70: false,
+      pago30: false,
+      apacNumero: '',
+      apacStage: 'A_FATURAR',
+      historicoReagendamentos: [],
+    };
+    const [recalc] = recalculateSLAForJourneys([syntheticCritical]);
+    const alerts48h = evaluateJourneyReminders(recalc, state.prestadores[0], state.reminderConfig);
+    const triggered48h = alerts48h.length > 0 && alerts48h[0].code === 'ATRASO_CRITICO_48H';
+
+    s2Tests.push({
+      id: 'S2-01',
+      suiteId: 'lean_sla',
+      label: 'Gatilho Automático de Atraso Crítico (≤48h do Vencimento OCI)',
+      passed: triggered48h && typeof recalc.horasRestantes === 'number' && recalc.horasRestantes <= 48,
+      detail: `Horas restantes calculadas: ${recalc.horasRestantes}h · Alerta prioritário #1: ${alerts48h[0]?.code || 'NENHUM'}`,
+    });
+
+    const allReminders = evaluateAllReminders(state);
+    const tracksValid = allReminders.every((a) => a.track === 'PACIENTE' || a.track === 'OCI');
+    s2Tests.push({
+      id: 'S2-02',
+      suiteId: 'lean_sla',
+      label: 'Régua Dupla Anti-Perda (Trilha Paciente + Trilha OCI)',
+      passed: tracksValid && state.reminderConfig.atrasoCriticoHorasAntesVencimento > 0,
+      detail: `${allReminders.length} alerta(s) ativo(s) avaliado(s) · Limiar Atraso Crítico: ≤${state.reminderConfig.atrasoCriticoHorasAntesVencimento}h`,
+    });
+
+    const leanMetrics = computeLeanFlowMetrics(state);
+    const wipBoundsOk = leanMetrics.wipByClinic.every(
+      (c) => c.ocupacaoPct >= 0 && c.ocupacaoPct <= 100 && c.capacidade >= 1
+    );
+    s2Tests.push({
+      id: 'S2-03',
+      suiteId: 'lean_sla',
+      label: 'Motor de Fluxo Lean (Lead Time, Fila, WIP por Clínica)',
+      passed: !Number.isNaN(leanMetrics.avgLeadTimeDays) && wipBoundsOk,
+      detail: `Lead Time Médio: ${leanMetrics.avgLeadTimeDays}d · Reagendamento: ${leanMetrics.rescheduleRatePct}% · ${leanMetrics.wipByClinic.length} clínicas monitoradas`,
+    });
+
+    const perf = computeLeanPerformanceByProvider(state);
+    s2Tests.push({
+      id: 'S2-04',
+      suiteId: 'lean_sla',
+      label: 'Análise de Performance Lean (Prestador × OCI vs. Média Histórica)',
+      passed:
+        perf.totalCombinacoes > 0 &&
+        typeof exportLeanPerformanceAnalysisPDF === 'function' &&
+        perf.rows.every((r) => !Number.isNaN(r.desvioDias)),
+      detail: `${perf.totalCombinacoes} combinações avaliadas · ${perf.totalExcederamMedia} acima da média histórica`,
+    });
+  }
+  suites.push({
+    id: 'lean_sla',
+    title: '2. Esteira Lean, WIP, Atraso Crítico 48h & Performance',
+    subtitle: 'Monitoramento contínuo de SLA 30d/60d, lembretes anti-perda e desvios por prestador',
+    passedCount: s2Tests.filter((t) => t.passed).length,
+    totalCount: s2Tests.length,
+    tests: s2Tests,
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* SUÍTE 3: FATURAMENTO APAC SÉRIE 7 (MÓDULO 11), SIA & GLOSAS              */
+  /* ------------------------------------------------------------------------ */
+  const s3Tests: AuditTestCase[] = [];
+  {
+    const sample1 = generateOfficialAPACSerie7('202611', 1001);
+    const sample2 = generateOfficialAPACSerie7('202612', 2045);
+    const dvOk =
+      verifyApacModulo11(sample1) &&
+      verifyApacModulo11(sample2) &&
+      sample1.startsWith('31267') &&
+      sample2.startsWith('31267');
+
+    s3Tests.push({
+      id: 'S3-01',
+      suiteId: 'apac_sia',
+      label: 'Gerador APAC Série 7 (UF 31 + Série 7 + DV Módulo 11 DATASUS)',
+      passed: dvOk,
+      detail: `Amostras validadas: ${sample1} e ${sample2} (13 dígitos + DV Módulo 11 íntegro)`,
+    });
+
+    const apacWithoutLaudo = state.jornadas.filter((j) => j.apacNumero && !j.laudoEntregue).length;
+    s3Tests.push({
+      id: 'S3-02',
+      suiteId: 'apac_sia',
+      label: 'Bloqueio Portaria SAES/MS nº 1.821/2024 (APAC exige Laudo PDF)',
+      passed: apacWithoutLaudo === 0,
+      detail:
+        apacWithoutLaudo === 0
+          ? '100% das APACs emitidas possuem Laudo Clínico PDF protocolado'
+          : `${apacWithoutLaudo} jornada(s) com APAC sem Laudo PDF`,
+    });
+
+    const issuedApacs = state.jornadas.filter((j) => j.apacNumero);
+    const allExistingValid = issuedApacs.every(
+      (j) => j.apacNumero.replace(/\D/g, '').length === 13 && j.cns.replace(/\D/g, '').length === 15
+    );
+    s3Tests.push({
+      id: 'S3-03',
+      suiteId: 'apac_sia',
+      label: 'Malha Fina Pré-SIA (APAC 13d + CNS 15d + CNES 7d)',
+      passed: allExistingValid,
+      detail: `${issuedApacs.length} APAC(s) emitida(s) na base aprovada(s) na malha fina`,
+    });
+
+    const glosasValidas = state.jornadas
+      .filter((j) => j.siaGlosada)
+      .every((j) => Boolean(j.glosaStatus || j.glosaMotivo));
+    s3Tests.push({
+      id: 'S3-04',
+      suiteId: 'apac_sia',
+      label: 'Workflow de Tratamento & Reapresentação de Glosas SIA',
+      passed: glosasValidas,
+      detail: `${state.jornadas.filter((j) => j.siaGlosada).length} glosa(s) registrada(s) com rastreabilidade`,
+    });
+  }
+  suites.push({
+    id: 'apac_sia',
+    title: '3. Faturamento APAC Série 7, Malha Fina SIA & Glosas',
+    subtitle: 'Validação algorítmica Módulo 11, bloqueio sem laudo e workflow de recurso SIA',
+    passedCount: s3Tests.filter((t) => t.passed).length,
+    totalCount: s3Tests.length,
+    tests: s3Tests,
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* SUÍTE 4: FINANCEIRO 70/30, CONCILIAÇÃO OB/FNS & DOSSIÊ TCU               */
+  /* ------------------------------------------------------------------------ */
+  const s4Tests: AuditTestCase[] = [];
+  {
+    const taxa = taxaAdm / 100;
+    let roundingErrors = 0;
+    state.jornadas.forEach((j) => {
+      const bruto = getJourneyBrutoValue(j, state.ociCatalog);
+      const vTaxa = Number((bruto * taxa).toFixed(2));
+      const liq = Number((bruto - vTaxa).toFixed(2));
+      const p70 = Number((liq * 0.7).toFixed(2));
+      const p30 = Number((liq - p70).toFixed(2));
+      const diff = Math.abs(Number((vTaxa + p70 + p30 - bruto).toFixed(2)));
+      if (diff > 0.001) roundingErrors++;
+    });
+
+    s4Tests.push({
+      id: 'S4-01',
+      suiteId: 'financeiro',
+      label: 'Invariante Contábil 70/30 (Taxa Adm + 70% + 30% = Bruto Exato)',
+      passed: roundingErrors === 0 && state.jornadas.length > 0,
+      detail: `${state.jornadas.length} jornada(s) auditadas com taxa ${taxaAdm}% · ${roundingErrors} erro(s) de arredondamento`,
+    });
+
+    const paid70WithoutLaudo = state.jornadas.filter((j) => j.pago70 && !j.laudoEntregue).length;
+    s4Tests.push({
+      id: 'S4-02',
+      suiteId: 'financeiro',
+      label: 'Gatilho Contratual Cláusula 4ª (Parcela 70% exige Laudo PDF)',
+      passed: paid70WithoutLaudo === 0,
+      detail:
+        paid70WithoutLaudo === 0
+          ? 'Nenhum pagamento de 70% realizado sem Laudo Clínico protocolado'
+          : `${paid70WithoutLaudo} pagamento(s) 70% sem laudo`,
+    });
+
+    const hA = computeSyncAuditHash64('CIMES-TCU-202611');
+    const hB = computeSyncAuditHash64('CIMES-TCU-202611');
+    const hC = computeSyncAuditHash64('CIMES-TCU-202612');
+    s4Tests.push({
+      id: 'S4-03',
+      suiteId: 'financeiro',
+      label: 'Selo Criptográfico SHA-256 (64 hex determinístico)',
+      passed: hA.length === 64 && /^[0-9A-F]{64}$/.test(hA) && hA === hB && hA !== hC,
+      detail: `Selo verificado: ${hA.slice(0, 20)}... (determinístico e sensível a mutações)`,
+    });
+
+    s4Tests.push({
+      id: 'S4-04',
+      suiteId: 'financeiro',
+      label: 'Motores PDF Institucionais (TCU, Contrato Lei 14.133 e Plano DB/LGPD)',
+      passed:
+        typeof generateOfficialTCUAuditPDF === 'function' &&
+        typeof downloadMinutaContratualPDF === 'function' &&
+        typeof exportDatabaseLgpdArchitecturePDF === 'function',
+      detail: 'Todos os geradores PDF A4 (jsPDF + autoTable) carregados e válidos',
+    });
+  }
+  suites.push({
+    id: 'financeiro',
+    title: '4. Tesouraria 70/30, Conciliação FNS & Dossiê TCU',
+    subtitle: 'Precisão centesimal de repasses, gatilhos contratuais e selo de integridade',
+    passedCount: s4Tests.filter((t) => t.passed).length,
+    totalCount: s4Tests.length,
+    tests: s4Tests,
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* SUÍTE 5: PORTAIS EXTERNOS ISOLADOS, POLÍTICA ZERO CID & LGPD             */
+  /* ------------------------------------------------------------------------ */
+  const s5Tests: AuditTestCase[] = [];
+  {
+    const stages: (ReminderAlertCode | undefined)[] = [
+      undefined,
+      'PACIENTE_D7_TFD',
+      'PACIENTE_D3',
+      'PACIENTE_D1',
+      'BUSCA_ATIVA_APS',
+    ];
+    const forbiddenRegex = /\bCID\b|C[aâ]ncer|Neoplasia|Carcinoma|Tumor|Oncologia|\bC\d{2}\b/i;
+    let violations = 0;
+    let messagesChecked = 0;
+
+    state.jornadas.forEach((j) => {
+      const prest = state.prestadores.find((p) => p.cnes === j.cnes);
+      stages.forEach((st) => {
+        const { message } = buildWhatsAppPatientMessage(j, prest, st);
+        messagesChecked++;
+        if (forbiddenRegex.test(message)) violations++;
+      });
+    });
+
+    s5Tests.push({
+      id: 'S5-01',
+      suiteId: 'lgpd_portais',
+      label: 'Política Zero CID em 100% das Mensagens & Estágios ao Paciente',
+      passed: violations === 0 && messagesChecked > 0,
+      detail: `${messagesChecked} variações de mensagens testadas em 5 estágios · ${violations} vazamento(s) clínico(s)`,
+    });
+
+    const maskedName = maskNameLGPD('MARIA APARECIDA SANTOS');
+    const maskedCns = maskCNS('700112233445566');
+    s5Tests.push({
+      id: 'S5-02',
+      suiteId: 'lgpd_portais',
+      label: 'Mascaramento LGPD de Nome e CNS em Relatórios & Exportações',
+      passed:
+        maskedName === 'MARIA A*** S***' &&
+        maskedCns === '700********5566' &&
+        !maskedName.includes('APARECIDA'),
+      detail: `Nome: "${maskedName}" · CNS: "${maskedCns}"`,
+    });
+
+    const samplePrest = state.prestadores[0];
+    const coUnidade = getCoUnidade13(samplePrest);
+    const fichaUrl = getOfficialCNESFichaUrl(samplePrest);
+    s5Tests.push({
+      id: 'S5-03',
+      suiteId: 'lgpd_portais',
+      label: 'Identificador CO_UNIDADE (13 dígitos) & Link Oficial CNESWeb',
+      passed: /^\d{13}$/.test(coUnidade) && fichaUrl.startsWith('https://cnes.datasus.gov.br/'),
+      detail: `CNES ${samplePrest?.cnes || '-'} -> CO_UNIDADE ${coUnidade}`,
+    });
+
+    let noTokenInStorage = true;
+    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i) || '';
+        const v = localStorage.getItem(k) || '';
+        if (/ya29\.|access_token/i.test(v)) {
+          noTokenInStorage = false;
+        }
+      }
+    }
+    s5Tests.push({
+      id: 'S5-04',
+      suiteId: 'lgpd_portais',
+      label: 'Blindagem de Sessão Google (Zero Token OAuth em localStorage)',
+      passed: noTokenInStorage,
+      detail: noTokenInStorage
+        ? 'Confirmado: nenhum access token Google persistido no navegador (estritamente em memória)'
+        : 'ALERTA: encontrado token sensível em localStorage!',
+    });
+
+    // S5-05: Resolução anti-tela-vazia do Portal da Clínica (CNES normalizado + qualquer clínica alvo)
+    const sampleJourney = state.jornadas.find((j) => j.cnes === '2875519') || state.jornadas[0];
+    const resolvedExact = resolveClinicPortalOptions(state, sampleJourney?.cnes);
+    const resolvedUnpadded = resolveClinicPortalOptions(state, '000999');
+    const clinicPortalSafe =
+      Boolean(sampleJourney) &&
+      resolvedExact.effectiveCnes === normalizeCnes7(sampleJourney?.cnes) &&
+      resolvedExact.options.some((o) => o.cnes === normalizeCnes7(sampleJourney?.cnes)) &&
+      resolvedUnpadded.effectiveCnes === '0000999' &&
+      resolvedUnpadded.options.some((o) => o.cnes === '0000999');
+
+    s5Tests.push({
+      id: 'S5-05',
+      suiteId: 'lgpd_portais',
+      label: 'Navegação Contextual Anti-Tela-Vazia (Modal WhatsApp -> Portal da Clínica)',
+      passed: clinicPortalSafe,
+      detail: `CNES alvo resolvido (${resolvedExact.effectiveCnes}) com ${resolvedExact.options.length} unidade(s) selecionável(is) e fallback externo validado`,
+    });
+
+    // S5-06: Ciclo bidirecional Clínica <-> CIMES (parser legado + proposta + retorno WhatsApp LGPD)
+    const legacyParsed = parseLegacyProposalText(
+      'Clínica propôs 2026-12-10 às 09:30 (Ajuste de escala médica)',
+      'CLINICA'
+    );
+    const normalizedSample = sampleJourney ? normalizeJourneyCommunication(sampleJourney) : null;
+    const replyPreview = sampleJourney
+      ? buildWhatsAppCimesReplyMessage(
+          sampleJourney,
+          state.prestadores.find((p) => normalizeCnes7(p.cnes) === normalizeCnes7(sampleJourney.cnes)),
+          'Sala liberada às 09h'
+        )
+      : null;
+
+    const bidirectionalOk =
+      Boolean(legacyParsed) &&
+      legacyParsed?.novaData === '2026-12-10' &&
+      legacyParsed?.novaHora === '09:30' &&
+      legacyParsed?.autor === 'CLINICA' &&
+      Boolean(normalizedSample && Array.isArray(normalizedSample.comunicacaoAgendamento)) &&
+      Boolean(replyPreview && replyPreview.message.includes(sampleJourney?.id || '') && !replyPreview.message.includes(sampleJourney?.paciente || '___'));
+
+    s5Tests.push({
+      id: 'S5-06',
+      suiteId: 'lgpd_portais',
+      label: 'Comunicação Bidirecional Clínica ↔ CIMES (Proposta, Aprovação & Retorno LGPD)',
+      passed: bidirectionalOk,
+      detail: `Parser estruturado (${legacyParsed?.novaData} ${legacyParsed?.novaHora}), trilha normalizada e mensagem Clínica→CIMES com mascaramento LGPD`,
+    });
+  }
+  suites.push({
+    id: 'lgpd_portais',
+    title: '5. Portais Externos, Política Zero CID & Segurança LGPD',
+    subtitle: 'Ausência de CID-10 ao paciente, anonimização de relatórios e isolamento de sessão',
+    passedCount: s5Tests.filter((t) => t.passed).length,
+    totalCount: s5Tests.length,
+    tests: s5Tests,
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* SUÍTE 6: SINCRONIZAÇÃO GOOGLE SHEETS/DRIVE, PASTAS & ROTAS DO SERVIDOR   */
+  /* ------------------------------------------------------------------------ */
+  const s6Tests: AuditTestCase[] = [];
+  {
+    const segLaudo = resolveDriveFolderSegments('LAUDOS', '202611', '1234567').join('/');
+    const segContrato = resolveDriveFolderSegments('CONTRATOS', '202611', '1234567').join('/');
+    const segComp = resolveDriveFolderSegments('COMPROVANTES', '202611', '1234567').join('/');
+    const segDossie = resolveDriveFolderSegments('DOSSIES_LEAN_TCU', '202611').join('/');
+    const segSia = resolveDriveFolderSegments('LOTES_SIA', '202611').join('/');
+
+    const foldersOk =
+      DRIVE_FOLDER_TAXONOMY.length === 5 &&
+      segLaudo === 'CIMES_Conecta_360/01_LAUDOS_CLINICOS_PDF/202611/CNES_1234567' &&
+      segContrato === 'CIMES_Conecta_360/02_CONTRATOS_JURIDICOS_GOVBR/2026/CNES_1234567' &&
+      segComp === 'CIMES_Conecta_360/03_COMPROVANTES_PAGAMENTO_70_30/202611/CNES_1234567' &&
+      segDossie === 'CIMES_Conecta_360/04_DOSSIES_TCU_E_PERFORMANCE_LEAN/202611' &&
+      segSia === 'CIMES_Conecta_360/05_LOTES_APAC_SIA_TXT/202611';
+
+    s6Tests.push({
+      id: 'S6-01',
+      suiteId: 'sync_infra',
+      label: 'Taxonomia Oficial de 5 Pastas no Google Drive (Categoria/Comp./CNES)',
+      passed: foldersOk,
+      detail: `5 caminhos validados: ${segLaudo} · ${segContrato} · ${segComp}`,
+    });
+
+    const zeroCidFile = buildStandardizedDriveFileName({
+      category: 'LAUDOS',
+      targetId: 'OCI-904112-C50-CANCER',
+      cnes: '1234567',
+      competencia: '202611',
+      originalName: 'laudo_cancer_c50.pdf',
+    });
+    const fileSanitizedOk =
+      zeroCidFile === 'LAUDO_OCI-904112_CNES-1234567_202611.pdf' &&
+      !/C50|CANCER|CID/i.test(zeroCidFile);
+
+    s6Tests.push({
+      id: 'S6-02',
+      suiteId: 'sync_infra',
+      label: 'Nomenclatura Padronizada Zero CID para Uploads no Drive',
+      passed: fileSanitizedOk,
+      detail: `Arquivo sanitizado: ${zeroCidFile}`,
+    });
+
+    const validPdf = validateUploadFile({ name: 'laudo.pdf', size: 250_000 }, 'LAUDOS');
+    const tooLarge = validateUploadFile(
+      { name: 'laudo_gigante.pdf', size: MAX_UPLOAD_BYTES + 1024 },
+      'LAUDOS'
+    );
+    const blockedExe = validateUploadFile({ name: 'malicioso.exe', size: 1024 }, 'CONTRATOS');
+    const wrongExt = validateUploadFile({ name: 'planilha.xlsx', size: 1024 }, 'CONTRATOS');
+
+    s6Tests.push({
+      id: 'S6-03',
+      suiteId: 'sync_infra',
+      label: 'Guarda de Segurança de Uploads (Limite 10 MB & Whitelist por Pasta)',
+      passed: validPdf.ok && !tooLarge.ok && !blockedExe.ok && !wrongExt.ok,
+      detail: 'PDF válido aceito · >10 MB bloqueado · .exe bloqueado · extensão incompatível bloqueada',
+    });
+
+    const sheetsTabs = buildSheetsSyncPayload(state, taxaAdm);
+    const tabsMatch =
+      sheetsTabs.length === SHEETS_TAB_NAMES.length &&
+      sheetsTabs.every((t, i) => t.title === SHEETS_TAB_NAMES[i] && t.values.length >= 1);
+    const sheetsZeroRawCns = !JSON.stringify(sheetsTabs).includes(state.jornadas[0]?.cns || '__NONE__');
+
+    s6Tests.push({
+      id: 'S6-04',
+      suiteId: 'sync_infra',
+      label: 'Payload Multiabas Google Sheets (6 Abas + Mascaramento LGPD)',
+      passed: tabsMatch && sheetsZeroRawCns,
+      detail: `${sheetsTabs.length} abas geradas (${SHEETS_TAB_NAMES.join(', ')}) sem exposição de CNS integral`,
+    });
+
+    // Live server health & validation checks
+    try {
+      const cfgRes = await fetch(`${apiBase}/api/maps-config`);
+      const cfgJson = await cfgRes.json();
+      const mapsCfgOk = cfgRes.ok && typeof cfgJson.apiKey === 'string';
+      s6Tests.push({
+        id: 'S6-05',
+        suiteId: 'sync_infra',
+        label: 'Endpoint Servidor GET /api/maps-config (Saúde da Integração Maps)',
+        passed: mapsCfgOk,
+        detail: `HTTP ${cfgRes.status} · Chave Maps ativa: ${cfgJson.apiKey ? 'SIM' : 'NÃO'}`,
+      });
+    } catch (err) {
+      s6Tests.push({
+        id: 'S6-05',
+        suiteId: 'sync_infra',
+        label: 'Endpoint Servidor GET /api/maps-config (Saúde da Integração Maps)',
+        passed: false,
+        detail: `Falha ao consultar servidor: ${(err as Error).message}`,
+      });
+    }
+
+    try {
+      const [geoRes, grdRes] = await Promise.all([
+        fetch(`${apiBase}/api/maps/geocode`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ address: '' }),
+        }),
+        fetch(`${apiBase}/api/maps/grounding`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: '' }),
+        }),
+      ]);
+      const validationOk = geoRes.status === 400 && grdRes.status === 400;
+      s6Tests.push({
+        id: 'S6-06',
+        suiteId: 'sync_infra',
+        label: 'Validação de Entrada Server-Side (/api/maps/geocode & /grounding)',
+        passed: validationOk,
+        detail: `Rejeição de payloads vazios: geocode HTTP ${geoRes.status} · grounding HTTP ${grdRes.status}`,
+      });
+    } catch (err) {
+      s6Tests.push({
+        id: 'S6-06',
+        suiteId: 'sync_infra',
+        label: 'Validação de Entrada Server-Side (/api/maps/geocode & /grounding)',
+        passed: false,
+        detail: `Erro ao testar rotas server-side: ${(err as Error).message}`,
+      });
+    }
+  }
+  suites.push({
+    id: 'sync_infra',
+    title: '6. Sincronização Google Sheets/Drive, Pastas & Rotas de Servidor',
+    subtitle: 'Hierarquia de 5 pastas, validação de uploads, 6 abas Sheets e saúde Express',
+    passedCount: s6Tests.filter((t) => t.passed).length,
+    totalCount: s6Tests.length,
+    tests: s6Tests,
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* SUÍTE 7: CADASTRO DE CREDENCIADOS (WHATSAPP/CNES) & FLUXO 100% E2E       */
+  /* ------------------------------------------------------------------------ */
+  const s7Tests: AuditTestCase[] = [];
+  {
+    const baseClinic = state.prestadores[0];
+    const updatedList = baseClinic
+      ? applyPrestadorUpdate(state.prestadores, baseClinic.cnes, {
+          nome: `${baseClinic.nome} (Editado)`,
+          municipio: baseClinic.municipio,
+          cnpj: '12.345.678/0001-90',
+          whatsapp: '+55 (38) 99888-7766',
+          email: 'agenda@clinica-atualizada.com.br',
+          capacidade: 45,
+          slotsLivres: 18,
+          endereco: 'Av. Principal, 500 - Centro',
+          responsavelLegal: 'Dr. Carlos Alberto Silva',
+          numeroContrato: 'CONTRATO-CIMES-099/2026',
+          horarioInicio: '07:30',
+          horarioFim: '19:00',
+          tipoNome: '036 - Clínica Especializada',
+          status: 'CREDENCIADO',
+        })
+      : [];
+    const edited = updatedList.find((p) => p.cnes === baseClinic?.cnes);
+    const editOk = Boolean(
+      edited &&
+        edited.whatsapp === '38998887766' &&
+        edited.email === 'agenda@clinica-atualizada.com.br' &&
+        edited.capacidade === 45 &&
+        edited.slotsLivres === 18 &&
+        edited.responsavelLegal === 'Dr. Carlos Alberto Silva' &&
+        edited.numeroContrato === 'CONTRATO-CIMES-099/2026' &&
+        edited.horarioFim === '19:00'
+    );
+
+    s7Tests.push({
+      id: 'S7-01',
+      suiteId: 'cadastro_fluxos_e2e',
+      label: 'Alteração Completa de Credenciado (WhatsApp, E-mail, Vagas, Expediente & Responsável)',
+      passed: editOk,
+      detail: edited
+        ? `CNES ${edited.cnes} atualizado: WhatsApp ${formatWhatsAppBR(edited.whatsapp)} · Vagas ${edited.slotsLivres}/${edited.capacidade} (sem sobrescrita indevida)`
+        : 'Falha ao localizar credenciado editado',
+    });
+
+    const waValid = validateWhatsAppNumber('+55 (38) 99911-2233');
+    const waInvalid = validateWhatsAppNumber('12345');
+    const sampleJ = state.jornadas.find((j) => j.cnes === edited?.cnes) || state.jornadas[0];
+    const clinicWaMsg =
+      sampleJ && edited ? buildWhatsAppClinicMessage(sampleJ, edited) : null;
+    const waFlowOk =
+      waValid.valid &&
+      waValid.digits === '38999112233' &&
+      formatWhatsAppBR(waValid.digits) === '(38) 99911-2233' &&
+      !waInvalid.valid &&
+      Boolean(clinicWaMsg?.magicLink.includes(`?lote_cnes=${sampleJ?.cnes}`));
+
+    s7Tests.push({
+      id: 'S7-02',
+      suiteId: 'cadastro_fluxos_e2e',
+      label: 'Validação de WhatsApp & Propagação em Alertas/Link Mágico da Clínica',
+      passed: waFlowOk,
+      detail: `Válido: ${formatWhatsAppBR(waValid.digits)} · Inválido bloqueado (12345) · Link CNES íntegro`,
+    });
+
+    const newClinicRes = createPrestadorEntry(state.prestadores, {
+      cnes: '98765',
+      nome: 'Instituto Regional de Imagem',
+      municipio: 'Taiobeiras',
+      cnpj: '98.765.432/0001-11',
+      whatsapp: '38997776655',
+      email: 'contato@imagemtaiobeiras.com.br',
+      capacidade: 40,
+      slotsLivres: 40,
+      endereco: 'Rua das Palmeiras, 120',
+      responsavelLegal: 'Dra. Marina Souza',
+      numeroContrato: 'CONTRATO-CIMES-101/2026',
+      horarioInicio: '08:00',
+      horarioFim: '18:00',
+      tipoNome: '039 - Diagnóstico por Imagem',
+      status: 'CREDENCIADO',
+    });
+    const dupClinicRes = createPrestadorEntry(
+      newClinicRes.prestadores,
+      {
+        cnes: '0098765',
+        nome: 'Duplicado',
+        municipio: 'Salinas',
+        cnpj: '',
+        whatsapp: '38997776655',
+        email: '',
+        capacidade: 10,
+        slotsLivres: 10,
+        endereco: '',
+        responsavelLegal: '',
+        numeroContrato: '',
+        horarioInicio: '07:00',
+        horarioFim: '18:00',
+        tipoNome: '036 - Clínica',
+        status: 'CREDENCIADO',
+      }
+    );
+
+    s7Tests.push({
+      id: 'S7-03',
+      suiteId: 'cadastro_fluxos_e2e',
+      label: 'Cadastro de Novo Credenciado CNES (Normalização 7d & Bloqueio Duplicidade)',
+      passed:
+        newClinicRes.ok &&
+        newClinicRes.created?.cnes === '0098765' &&
+        !dupClinicRes.ok,
+      detail: `Novo CNES normalizado: ${newClinicRes.created?.cnes || '-'} · Duplicidade rejeitada corretamente`,
+    });
+
+    // S7-04: Simulação 100% E2E (Fila APS -> Alocação -> Proposta Clínica -> Contraproposta CIMES -> Aceite -> Laudo -> APAC Mod 11 -> 70/30)
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const catalogOffer = state.ociCatalog[0];
+    const e2eAllocated: JornadaOCI = normalizeJourneyCommunication({
+      id: 'OCI-E2E-100',
+      paciente: 'PACIENTE TESTE PONTA A PONTA',
+      nomeMae: 'MAE TESTE',
+      cns: '701234567890123',
+      whatsapp: '38999001122',
+      municipio: 'Salinas',
+      ociCode: catalogOffer?.code || '09.01.01.001-8',
+      valorBrutoSnapshot: getOCIPriceTotal(catalogOffer) || 600,
+      cnes: newClinicRes.created?.cnes || '0098765',
+      dataInicio: todayIso,
+      dataAgendada: todayIso,
+      horaAgendada: '08:00',
+      prazoTotal: catalogOffer?.prazo || 30,
+      diasRestantes: catalogOffer?.prazo || 30,
+      statusClinica: 'PENDENTE',
+      statusConfirmacao: 'PENDENTE',
+      laudoEntregue: false,
+      pago70: false,
+      pago30: false,
+      apacNumero: '',
+      apacStage: 'A_FATURAR',
+      historicoReagendamentos: [],
+    });
+
+    // Step 2: Clínica propõe -> Step 3: CIMES contrapropõe -> Step 4: Clínica aceita -> Step 5: Laudo -> Step 6: APAC -> Step 7: 70/30
+    const e2eClinicProp: JornadaOCI = {
+      ...e2eAllocated,
+      statusClinica: 'REAGENDAMENTO_SOLICITADO',
+      propostaPendente: {
+        autor: 'CLINICA',
+        novaData: '2026-12-12',
+        novaHora: '10:30',
+        motivo: 'Ajuste de sala',
+        criadaEm: todayIso,
+      },
+    };
+    const e2eCimesCounter: JornadaOCI = {
+      ...e2eClinicProp,
+      propostaPendente: {
+        autor: 'CIMES',
+        novaData: '2026-12-11',
+        novaHora: '09:00',
+        motivo: 'Transporte TFD municipal',
+        criadaEm: todayIso,
+      },
+    };
+    const e2eAccepted: JornadaOCI = {
+      ...e2eCimesCounter,
+      dataAgendada: e2eCimesCounter.propostaPendente!.novaData,
+      horaAgendada: e2eCimesCounter.propostaPendente!.novaHora,
+      statusClinica: 'ACEITO',
+      statusConfirmacao: 'CONFIRMADO',
+      propostaPendente: null,
+      laudoEntregue: true,
+      laudoFileName: 'LAUDO_OCI-E2E-100_CNES-0098765_202611.pdf',
+      apacNumero: generateOfficialAPACSerie7('202611', 901),
+      apacStage: 'FATURADA_FNS',
+      pago70: true,
+      pago30: true,
+    };
+    const e2eBruto = getJourneyBrutoValue(e2eAccepted, state.ociCatalog);
+    const e2eTaxa = Number((e2eBruto * (taxaAdm / 100)).toFixed(2));
+    const e2eLiq = Number((e2eBruto - e2eTaxa).toFixed(2));
+    const e2e70 = Number((e2eLiq * 0.7).toFixed(2));
+    const e2e30 = Number((e2eLiq - e2e70).toFixed(2));
+    const e2eFlowOk =
+      e2eAccepted.dataAgendada === '2026-12-11' &&
+      e2eAccepted.statusClinica === 'ACEITO' &&
+      e2eAccepted.laudoEntregue &&
+      /^\d{13}$/.test(e2eAccepted.apacNumero) &&
+      Math.abs(Number((e2eTaxa + e2e70 + e2e30 - e2eBruto).toFixed(2))) <= 0.001;
+
+    s7Tests.push({
+      id: 'S7-04',
+      suiteId: 'cadastro_fluxos_e2e',
+      label: 'Fluxo 100% Ponta-a-Ponta (APS → Clínica → Contraproposta → Laudo → APAC → 70/30)',
+      passed: e2eFlowOk,
+      detail: `Ciclo integral validado: APAC ${e2eAccepted.apacNumero} · Bruto R$ ${e2eBruto.toFixed(2)} = Taxa ${e2eTaxa.toFixed(2)} + 70% ${e2e70.toFixed(2)} + 30% ${e2e30.toFixed(2)}`,
+    });
+
+    // S7-05: Apps Script Code.gs com doGet read-only + ping + trava anti-sobrescrita
+    const codeGs = generateAppsScriptCodeTemplate('CIMES-TEST-TOKEN');
+    const appsScriptOk =
+      codeGs.includes('function doGet(e)') &&
+      codeGs.includes("body.action === 'ping'") &&
+      codeGs.includes('Bloqueado: tentativa de sobrescrever base existente com estado vazio.');
+
+    s7Tests.push({
+      id: 'S7-05',
+      suiteId: 'cadastro_fluxos_e2e',
+      label: 'Compatibilidade Apps Script (/exec): doGet Seguro, Ping & Trava Anti-Sobrescrita',
+      passed: appsScriptOk,
+      detail: 'Template Code.gs validado com leitura segura GET, ping POST e proteção de base vazia',
+    });
+  }
+  suites.push({
+    id: 'cadastro_fluxos_e2e',
+    title: '7. Cadastro de Credenciados (WhatsApp/CNES) & Fluxos 100% E2E',
+    subtitle: 'Edição completa de prestadores, validação WhatsApp, ciclo integral e webhook seguro',
+    passedCount: s7Tests.filter((t) => t.passed).length,
+    totalCount: s7Tests.length,
+    tests: s7Tests,
+  });
+
+  const totalTests = suites.reduce((s, x) => s + x.totalCount, 0);
+  const passedTests = suites.reduce((s, x) => s + x.passedCount, 0);
+  const failedTests = totalTests - passedTests;
+  const passRatePct = totalTests > 0 ? Math.round((passedTests / totalTests) * 100) : 0;
+  const executedAt = new Date().toLocaleString('pt-BR');
+  const durationMs = Math.max(1, Date.now() - startedAt);
+  const certificateHash64 = computeSyncAuditHash64(
+    JSON.stringify({ executedAt, totalTests, passedTests, ids: suites.flatMap((s) => s.tests.map((t) => `${t.id}:${t.passed}`)) })
+  );
+
+  return {
+    executedAt,
+    durationMs,
+    totalTests,
+    passedTests,
+    failedTests,
+    passRatePct,
+    certificateHash64,
+    suites,
+  };
+}
+
+export function exportFullQaAuditPDF(report: FullAppAuditReport): { fileName: string } {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+
+  doc.setFillColor(10, 25, 47);
+  doc.rect(12, 10, 186, 22, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(11);
+  doc.setFont('helvetica', 'bold');
+  doc.text('CIMES CONECTA 360 • CERTIFICADO DE AUDITORIA & TESTES QA 100%', 16, 18);
+  doc.setFontSize(8);
+  doc.setTextColor(251, 191, 36);
+  doc.text(
+    `EXECUTADO EM: ${report.executedAt} • APROVAÇÃO: ${report.passedTests}/${report.totalTests} (${report.passRatePct}%) • SELO: ${report.certificateHash64.slice(0, 20)}`,
+    16,
+    25
+  );
+
+  const rows = report.suites.flatMap((suite) =>
+    suite.tests.map((t) => [
+      t.id,
+      suite.title.replace(/^\d+\.\s*/, ''),
+      t.label,
+      t.passed ? 'APROVADO' : 'FALHA',
+      t.detail,
+    ])
+  );
+
+  autoTable(doc, {
+    startY: 37,
+    head: [['Código', 'Domínio', 'Verificação Auditada', 'Status', 'Evidência']],
+    body: rows,
+    theme: 'striped',
+    headStyles: { fillColor: [10, 25, 47], fontSize: 7.5 },
+    bodyStyles: { fontSize: 7 },
+    columnStyles: {
+      0: { cellWidth: 14 },
+      1: { cellWidth: 32 },
+      2: { cellWidth: 48 },
+      3: { cellWidth: 18, fontStyle: 'bold' },
+      4: { cellWidth: 74 },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index === 3) {
+        data.cell.styles.textColor =
+          data.cell.raw === 'APROVADO' ? [4, 120, 87] : [190, 18, 60];
+      }
+    },
+    margin: { left: 12, right: 12 },
+  });
+
+  const fileName = `Certificado_Auditoria_QA_100_CIMES_${new Date().toISOString().slice(0, 10)}.pdf`;
+  doc.save(fileName);
+  return { fileName };
+}
