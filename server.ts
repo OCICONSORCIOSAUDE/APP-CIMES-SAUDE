@@ -1,20 +1,265 @@
 import 'dotenv/config';
 import express, { Request, Response } from 'express';
-import path from 'path';
+import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
+import { createInitialState, DEFAULT_REMINDER_CONFIG } from './src/data/initialState.ts';
+import type {
+  AuditLogEntry,
+  CimesState,
+  JornadaOCI,
+  PatientPortalView,
+  PrestadorCNES,
+  SchedulingMessage,
+} from './src/types/cimes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
+const STATE_FILE = path.resolve(__dirname, '.cimes-runtime-state.json');
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const HHMM_RE = /^\d{2}:\d{2}$/;
 
 interface GroundingSource {
   title: string;
   uri: string;
   placeId?: string;
   snippets: string[];
+}
+
+interface RuntimeStore {
+  version: number;
+  updatedAt: string;
+  state: CimesState;
+}
+
+function normalizeProtocolServer(raw: unknown): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[.,;:!?)\]}>'"]+$/g, '')
+    .replace(/^['"(<[{]+/g, '')
+    .trim()
+    .slice(0, 64)
+    .toUpperCase();
+}
+
+function normalizeCnesServer(raw: unknown): string {
+  const digits = String(raw || '').replace(/\D/g, '').slice(0, 7);
+  if (!digits) return '';
+  return digits.padStart(7, '0');
+}
+
+function sanitizeText(raw: unknown, maxLen: number): string {
+  return String(raw || '')
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function buildSanitizedPatientView(
+  j: JornadaOCI,
+  prestadores: PrestadorCNES[],
+  updatedAt: string
+): PatientPortalView {
+  const normCnes = normalizeCnesServer(j.cnes);
+  const prest = prestadores.find((p) => normalizeCnesServer(p.cnes) === normCnes);
+  const primeiroNome = String(j.paciente || 'Beneficiário').trim().split(/\s+/)[0] || 'Beneficiário';
+  return {
+    id: j.id,
+    primeiroNome,
+    municipio: j.municipio || 'Salinas',
+    dataAgendada: j.dataAgendada || '',
+    horaAgendada: j.horaAgendada || '08:00',
+    statusConfirmacao: j.statusConfirmacao || 'PENDENTE',
+    propostaReagendamento: j.propostaReagendamento || '',
+    updatedAt,
+    prestador: prest
+      ? {
+          cnes: normalizeCnesServer(prest.cnes),
+          nome: prest.nome,
+          endereco: prest.endereco,
+          municipio: prest.municipio,
+        }
+      : undefined,
+  };
+}
+
+function mergeSchedulingMessages(
+  existing: SchedulingMessage[] | undefined,
+  incoming: SchedulingMessage[] | undefined
+): SchedulingMessage[] {
+  const map = new Map<string, SchedulingMessage>();
+  for (const m of existing || []) {
+    if (m && m.id) map.set(m.id, m);
+  }
+  for (const m of incoming || []) {
+    if (m && m.id && !map.has(m.id)) map.set(m.id, m);
+  }
+  return Array.from(map.values()).slice(-60);
+}
+
+function mergeAuditLogs(existing: AuditLogEntry[], incoming: AuditLogEntry[]): AuditLogEntry[] {
+  const seen = new Set<string>();
+  const out: AuditLogEntry[] = [];
+  for (const entry of [...incoming, ...existing]) {
+    if (!entry || !entry.evento) continue;
+    const key = `${entry.ts || ''}|${entry.evento}|${entry.detalhe || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+function mergeServerAndOperatorState(current: CimesState, incoming: CimesState): CimesState {
+  const currentById = new Map<string, JornadaOCI>();
+  for (const j of current.jornadas || []) {
+    currentById.set(normalizeProtocolServer(j.id), j);
+  }
+
+  const mergedJornadas: JornadaOCI[] = (incoming.jornadas || []).map((incJ) => {
+    const prevJ = currentById.get(normalizeProtocolServer(incJ.id));
+    if (!prevJ) return incJ;
+
+    const merged: JornadaOCI = {
+      ...incJ,
+      comunicacaoAgendamento: mergeSchedulingMessages(
+        prevJ.comunicacaoAgendamento,
+        incJ.comunicacaoAgendamento
+      ),
+    };
+
+    const prevPatTs = prevJ.ultimaRespostaPacienteEm || '';
+    const incPatTs = incJ.ultimaRespostaPacienteEm || '';
+    if (prevPatTs && (!incPatTs || prevPatTs > incPatTs)) {
+      merged.statusConfirmacao = prevJ.statusConfirmacao;
+      if (prevJ.statusConfirmacao === 'REAGENDAMENTO_SOLICITADO' && prevJ.propostaReagendamento) {
+        merged.propostaReagendamento = prevJ.propostaReagendamento;
+      } else if (prevJ.statusConfirmacao === 'CONFIRMADO') {
+        merged.propostaReagendamento = '';
+      }
+      merged.ultimaRespostaPacienteEm = prevPatTs;
+    }
+
+    const prevClinTs = prevJ.ultimaRespostaClinicaEm || '';
+    const incClinTs = incJ.ultimaRespostaClinicaEm || '';
+    if (prevClinTs && (!incClinTs || prevClinTs > incClinTs)) {
+      merged.statusClinica = prevJ.statusClinica;
+      merged.propostaPendente = prevJ.propostaPendente;
+      merged.ultimaInteracaoAutor = prevJ.ultimaInteracaoAutor;
+      merged.ultimaInteracaoEm = prevJ.ultimaInteracaoEm;
+      merged.ultimaRespostaClinicaEm = prevClinTs;
+      if (prevJ.propostaReagendamento) {
+        merged.propostaReagendamento = prevJ.propostaReagendamento;
+      }
+      if (prevJ.laudoEntregue && !incJ.laudoEntregue) {
+        merged.laudoEntregue = true;
+        merged.laudoData = prevJ.laudoData;
+        merged.laudoFileName = prevJ.laudoFileName;
+        merged.laudoDriveUrl = prevJ.laudoDriveUrl;
+      }
+    }
+
+    return merged;
+  });
+
+  return {
+    ociCatalog:
+      Array.isArray(incoming.ociCatalog) && incoming.ociCatalog.length > 0
+        ? incoming.ociCatalog
+        : current.ociCatalog,
+    prestadores:
+      Array.isArray(incoming.prestadores) && incoming.prestadores.length > 0
+        ? incoming.prestadores
+        : current.prestadores,
+    filaMunicipal: Array.isArray(incoming.filaMunicipal)
+      ? incoming.filaMunicipal
+      : current.filaMunicipal,
+    jornadas: mergedJornadas,
+    auditLogs: mergeAuditLogs(current.auditLogs || [], incoming.auditLogs || []),
+    reminderConfig: {
+      ...DEFAULT_REMINDER_CONFIG,
+      ...(current.reminderConfig || {}),
+      ...(incoming.reminderConfig || {}),
+    },
+  };
+}
+
+function loadRuntimeStore(): RuntimeStore {
+  try {
+    if (fs.existsSync(STATE_FILE)) {
+      const raw = fs.readFileSync(STATE_FILE, 'utf-8');
+      const parsed = JSON.parse(raw) as Partial<RuntimeStore>;
+      if (
+        parsed &&
+        parsed.state &&
+        Array.isArray(parsed.state.prestadores) &&
+        parsed.state.prestadores.length > 0
+      ) {
+        return {
+          version: typeof parsed.version === 'number' && parsed.version > 0 ? parsed.version : 1,
+          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+          state: {
+            ...createInitialState(),
+            ...parsed.state,
+            reminderConfig: {
+              ...DEFAULT_REMINDER_CONFIG,
+              ...(parsed.state.reminderConfig || {}),
+            },
+          },
+        };
+      }
+    }
+  } catch {
+    // Fall back to clean initial state if disk file is missing or unreadable
+  }
+  return {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    state: createInitialState(),
+  };
+}
+
+function persistRuntimeStore(store: RuntimeStore): void {
+  try {
+    const tmpFile = `${STATE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(store), 'utf-8');
+    fs.renameSync(tmpFile, STATE_FILE);
+  } catch {
+    // Non-fatal in read-only environments; in-memory store stays authoritative
+  }
+}
+
+const runtimeStore: RuntimeStore = loadRuntimeStore();
+
+function commitRuntimeMutation(
+  mutator: (prev: CimesState) => CimesState,
+  audit?: { evento: string; detalhe: string }
+): RuntimeStore {
+  const next = mutator(runtimeStore.state);
+  const nowIso = new Date().toISOString();
+  const auditLogs = audit
+    ? [
+        {
+          ts: new Date().toLocaleString('pt-BR'),
+          evento: audit.evento,
+          detalhe: audit.detalhe,
+        },
+        ...(next.auditLogs || []),
+      ].slice(0, 200)
+    : next.auditLogs || [];
+  runtimeStore.state = {
+    ...next,
+    auditLogs,
+  };
+  runtimeStore.version += 1;
+  runtimeStore.updatedAt = nowIso;
+  persistRuntimeStore(runtimeStore);
+  return runtimeStore;
 }
 
 function getMapsApiKey(): string {
@@ -27,7 +272,653 @@ function getMapsApiKey(): string {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '256kb' }));
+  app.use(express.json({ limit: '2mb' }));
+
+  // =========================================================================
+  // CROSS-DEVICE SYNC & PORTAL API (Central CIMES <-> Patient Phone <-> Clinic)
+  // =========================================================================
+  app.get('/api/sync/state', (req: Request, res: Response) => {
+    const sinceParam = Number(req.query.sinceVersion || 0);
+    if (Number.isFinite(sinceParam) && sinceParam > 0 && sinceParam === runtimeStore.version) {
+      return res.json({
+        changed: false,
+        version: runtimeStore.version,
+        updatedAt: runtimeStore.updatedAt,
+      });
+    }
+    return res.json({
+      changed: true,
+      version: runtimeStore.version,
+      updatedAt: runtimeStore.updatedAt,
+      state: runtimeStore.state,
+    });
+  });
+
+  app.put('/api/sync/state', (req: Request, res: Response) => {
+    const incoming = req.body?.state as CimesState | undefined;
+    if (
+      !incoming ||
+      typeof incoming !== 'object' ||
+      !Array.isArray(incoming.prestadores) ||
+      incoming.prestadores.length === 0 ||
+      !Array.isArray(incoming.jornadas)
+    ) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Payload de sincronização inválido ou vazio.',
+      });
+    }
+
+    const merged = mergeServerAndOperatorState(runtimeStore.state, incoming);
+    runtimeStore.state = merged;
+    runtimeStore.version += 1;
+    runtimeStore.updatedAt = new Date().toISOString();
+    persistRuntimeStore(runtimeStore);
+
+    return res.json({
+      ok: true,
+      version: runtimeStore.version,
+      updatedAt: runtimeStore.updatedAt,
+      state: runtimeStore.state,
+    });
+  });
+
+  // LGPD Zero-CID Patient Portal lookup (returns ONLY sanitized appointment info, never CNS/CPF/CID)
+  app.get('/api/portal/paciente/:protocolo', (req: Request, res: Response) => {
+    const targetId = normalizeProtocolServer(req.params.protocolo);
+    if (!targetId) {
+      return res.status(400).json({ ok: false, version: runtimeStore.version, error: 'Protocolo inválido.' });
+    }
+    const journey = runtimeStore.state.jornadas.find(
+      (j) => normalizeProtocolServer(j.id) === targetId
+    );
+    if (!journey) {
+      return res.status(404).json({
+        ok: false,
+        version: runtimeStore.version,
+        error: 'Protocolo não localizado na central do Consórcio CIMES.',
+      });
+    }
+    return res.json({
+      ok: true,
+      version: runtimeStore.version,
+      portalView: buildSanitizedPatientView(
+        journey,
+        runtimeStore.state.prestadores,
+        runtimeStore.updatedAt
+      ),
+    });
+  });
+
+  // Patient Portal live response (Confirm Presence or Request New Date / TFD adjustment)
+  app.post('/api/portal/paciente/:protocolo/respond', (req: Request, res: Response) => {
+    const targetId = normalizeProtocolServer(req.params.protocolo);
+    if (!targetId) {
+      return res.status(400).json({ ok: false, version: runtimeStore.version, error: 'Protocolo inválido.' });
+    }
+    const existing = runtimeStore.state.jornadas.find(
+      (j) => normalizeProtocolServer(j.id) === targetId
+    );
+    if (!existing) {
+      return res.status(404).json({
+        ok: false,
+        version: runtimeStore.version,
+        error: 'Protocolo não localizado na central do Consórcio CIMES.',
+      });
+    }
+
+    const action = typeof req.body?.action === 'string' ? req.body.action.toUpperCase() : '';
+    const nowIso = new Date().toISOString();
+    const tsBr = new Date().toLocaleString('pt-BR');
+
+    if (action === 'CONFIRM') {
+      commitRuntimeMutation(
+        (prev) => ({
+          ...prev,
+          jornadas: prev.jornadas.map((j) =>
+            normalizeProtocolServer(j.id) === targetId
+              ? {
+                  ...j,
+                  statusConfirmacao: 'CONFIRMADO',
+                  propostaReagendamento:
+                    j.statusClinica === 'REAGENDAMENTO_SOLICITADO' ? j.propostaReagendamento : '',
+                  ultimaRespostaPacienteEm: nowIso,
+                }
+              : j
+          ),
+        }),
+        {
+          evento: 'PACIENTE_CONFIRMOU_PRESENCA',
+          detalhe: `Beneficiário confirmou presença via Portal Zero CID (${existing.id}) às ${tsBr}`,
+        }
+      );
+
+      const updated = runtimeStore.state.jornadas.find(
+        (j) => normalizeProtocolServer(j.id) === targetId
+      )!;
+      return res.json({
+        ok: true,
+        version: runtimeStore.version,
+        portalView: buildSanitizedPatientView(
+          updated,
+          runtimeStore.state.prestadores,
+          runtimeStore.updatedAt
+        ),
+      });
+    }
+
+    if (action === 'RESCHEDULE') {
+      const novaData = sanitizeText(req.body?.novaData, 20);
+      const novoPeriodo = sanitizeText(req.body?.novoPeriodo, 80) || 'Manhã (08:00 - 11:30)';
+      const motivo = sanitizeText(req.body?.motivo, 240) || 'Ajuste de transporte TFD municipal';
+
+      if (!ISO_DATE_RE.test(novaData)) {
+        return res.status(400).json({
+          ok: false,
+          version: runtimeStore.version,
+          error: 'Informe uma data válida no formato AAAA-MM-DD.',
+        });
+      }
+
+      const proposta = `Paciente solicitou ${novaData} · ${novoPeriodo} (${motivo})`;
+      commitRuntimeMutation(
+        (prev) => ({
+          ...prev,
+          jornadas: prev.jornadas.map((j) =>
+            normalizeProtocolServer(j.id) === targetId
+              ? {
+                  ...j,
+                  statusConfirmacao: 'REAGENDAMENTO_SOLICITADO',
+                  propostaReagendamento: proposta,
+                  ultimaRespostaPacienteEm: nowIso,
+                }
+              : j
+          ),
+        }),
+        {
+          evento: 'PACIENTE_SOLICITOU_REAGENDAMENTO',
+          detalhe: `${existing.id}: ${proposta}`,
+        }
+      );
+
+      const updated = runtimeStore.state.jornadas.find(
+        (j) => normalizeProtocolServer(j.id) === targetId
+      )!;
+      return res.json({
+        ok: true,
+        version: runtimeStore.version,
+        portalView: buildSanitizedPatientView(
+          updated,
+          runtimeStore.state.prestadores,
+          runtimeStore.updatedAt
+        ),
+      });
+    }
+
+    return res.status(400).json({
+      ok: false,
+      version: runtimeStore.version,
+      error: 'Ação do paciente não reconhecida.',
+    });
+  });
+
+  // Scoped Clinic Portal lookup (returns ONLY that CNES prestador + its own journeys)
+  app.get('/api/portal/clinica/:cnes', (req: Request, res: Response) => {
+    const cleanCnes = normalizeCnesServer(req.params.cnes);
+    if (!cleanCnes) {
+      return res.status(400).json({ ok: false, version: runtimeStore.version, error: 'CNES inválido.' });
+    }
+    const prestador = runtimeStore.state.prestadores.find(
+      (p) => normalizeCnesServer(p.cnes) === cleanCnes
+    );
+    if (!prestador) {
+      return res.status(404).json({
+        ok: false,
+        version: runtimeStore.version,
+        updatedAt: runtimeStore.updatedAt,
+        error: `CNES ${cleanCnes} não localizado na Rede Credenciada CIMES.`,
+      });
+    }
+    const jornadas = runtimeStore.state.jornadas.filter(
+      (j) => normalizeCnesServer(j.cnes) === cleanCnes
+    );
+    return res.json({
+      ok: true,
+      version: runtimeStore.version,
+      updatedAt: runtimeStore.updatedAt,
+      prestador,
+      jornadas,
+    });
+  });
+
+  // Scoped Clinic Portal live responses (Confirm, Batch Confirm, Propose, Accept Counter, Chat, Laudo, Profile)
+  app.post('/api/portal/clinica/:cnes/respond', (req: Request, res: Response) => {
+    const cleanCnes = normalizeCnesServer(req.params.cnes);
+    if (!cleanCnes) {
+      return res.status(400).json({ ok: false, version: runtimeStore.version, error: 'CNES inválido.' });
+    }
+    const prestador = runtimeStore.state.prestadores.find(
+      (p) => normalizeCnesServer(p.cnes) === cleanCnes
+    );
+    if (!prestador) {
+      return res.status(404).json({
+        ok: false,
+        version: runtimeStore.version,
+        updatedAt: runtimeStore.updatedAt,
+        error: `CNES ${cleanCnes} não localizado na Rede Credenciada CIMES.`,
+      });
+    }
+
+    const action = typeof req.body?.action === 'string' ? req.body.action.toUpperCase() : '';
+    const nowIso = new Date().toISOString();
+    const tsBr = new Date().toLocaleString('pt-BR');
+    let affectedCount = 0;
+
+    if (action === 'CONFIRM_SINGLE') {
+      const jId = normalizeProtocolServer(req.body?.journeyId);
+      const target = runtimeStore.state.jornadas.find(
+        (j) => normalizeProtocolServer(j.id) === jId && normalizeCnesServer(j.cnes) === cleanCnes
+      );
+      if (!target) {
+        return res.status(404).json({ ok: false, error: 'Protocolo não pertence a este CNES.' });
+      }
+      affectedCount = 1;
+      commitRuntimeMutation(
+        (prev) => ({
+          ...prev,
+          jornadas: prev.jornadas.map((j) =>
+            normalizeProtocolServer(j.id) === jId
+              ? {
+                  ...j,
+                  statusClinica: 'ACEITO',
+                  propostaReagendamento: '',
+                  propostaPendente: null,
+                  ultimaInteracaoAutor: 'CLINICA',
+                  ultimaInteracaoEm: tsBr,
+                  ultimaRespostaClinicaEm: nowIso,
+                  comunicacaoAgendamento: [
+                    ...(j.comunicacaoAgendamento || []),
+                    {
+                      id: `MSG-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                      ts: tsBr,
+                      autor: 'CLINICA',
+                      tipo: 'CONFIRMACAO',
+                      mensagem: `Clínica confirmou o agendamento para ${j.dataAgendada || '-'} às ${j.horaAgendada || '08:00'}.`,
+                      dataSugerida: j.dataAgendada,
+                      horaSugerida: j.horaAgendada,
+                    },
+                  ],
+                }
+              : j
+          ),
+        }),
+        {
+          evento: 'CLINICA_CONFIRMOU_AGENDA',
+          detalhe: `CNES ${cleanCnes} confirmou protocolo ${target.id} via Portal da Clínica`,
+        }
+      );
+    } else if (action === 'CONFIRM_BATCH') {
+      const dateFilter = sanitizeText(req.body?.dateFilter, 20);
+      commitRuntimeMutation(
+        (prev) => ({
+          ...prev,
+          jornadas: prev.jornadas.map((j) => {
+            if (
+              normalizeCnesServer(j.cnes) === cleanCnes &&
+              !j.laudoEntregue &&
+              j.statusClinica !== 'ACEITO' &&
+              (!dateFilter || j.dataAgendada === dateFilter)
+            ) {
+              affectedCount += 1;
+              return {
+                ...j,
+                statusClinica: 'ACEITO',
+                propostaReagendamento: '',
+                propostaPendente: null,
+                ultimaInteracaoAutor: 'CLINICA',
+                ultimaInteracaoEm: tsBr,
+                ultimaRespostaClinicaEm: nowIso,
+                comunicacaoAgendamento: [
+                  ...(j.comunicacaoAgendamento || []),
+                  {
+                    id: `MSG-${Date.now()}-${affectedCount}`,
+                    ts: tsBr,
+                    autor: 'CLINICA',
+                    tipo: 'CONFIRMACAO',
+                    mensagem: `Confirmação em lote pela clínica para ${j.dataAgendada || '-'} às ${j.horaAgendada || '08:00'}.`,
+                    dataSugerida: j.dataAgendada,
+                    horaSugerida: j.horaAgendada,
+                  },
+                ],
+              };
+            }
+            return j;
+          }),
+        }),
+        {
+          evento: 'CLINICA_CONFIRMACAO_LOTE',
+          detalhe: `Clínica CNES ${cleanCnes} confirmou ${affectedCount} agendamento(s) em massa`,
+        }
+      );
+    } else if (action === 'PROPOSE_SINGLE') {
+      const jId = normalizeProtocolServer(req.body?.journeyId);
+      const novaData = sanitizeText(req.body?.novaData, 20);
+      const novaHora = sanitizeText(req.body?.novaHora, 10) || '08:00';
+      const motivo = sanitizeText(req.body?.motivo, 300);
+
+      if (!ISO_DATE_RE.test(novaData) || !HHMM_RE.test(novaHora) || !motivo) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Informe data (AAAA-MM-DD), horário (HH:MM) e justificativa da clínica.',
+        });
+      }
+      const target = runtimeStore.state.jornadas.find(
+        (j) => normalizeProtocolServer(j.id) === jId && normalizeCnesServer(j.cnes) === cleanCnes
+      );
+      if (!target) {
+        return res.status(404).json({ ok: false, error: 'Protocolo não pertence a este CNES.' });
+      }
+      affectedCount = 1;
+      const texto = `Clínica propôs ${novaData} às ${novaHora} (${motivo})`;
+      commitRuntimeMutation(
+        (prev) => ({
+          ...prev,
+          jornadas: prev.jornadas.map((j) =>
+            normalizeProtocolServer(j.id) === jId
+              ? {
+                  ...j,
+                  statusClinica: 'REAGENDAMENTO_SOLICITADO',
+                  propostaReagendamento: texto,
+                  propostaPendente: {
+                    autor: 'CLINICA',
+                    novaData,
+                    novaHora,
+                    motivo,
+                    criadaEm: tsBr,
+                  },
+                  ultimaInteracaoAutor: 'CLINICA',
+                  ultimaInteracaoEm: tsBr,
+                  ultimaRespostaClinicaEm: nowIso,
+                  comunicacaoAgendamento: [
+                    ...(j.comunicacaoAgendamento || []),
+                    {
+                      id: `MSG-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                      ts: tsBr,
+                      autor: 'CLINICA',
+                      tipo: 'PROPOSTA_CLINICA',
+                      mensagem: motivo,
+                      dataSugerida: novaData,
+                      horaSugerida: novaHora,
+                    },
+                  ],
+                }
+              : j
+          ),
+        }),
+        {
+          evento: 'PROPOSTA_REAGENDAMENTO_CLINICA',
+          detalhe: `Protocolo ${target.id}: ${texto}`,
+        }
+      );
+    } else if (action === 'PROPOSE_BATCH') {
+      const oldDate = sanitizeText(req.body?.oldDate, 20);
+      const novaData = sanitizeText(req.body?.novaData, 20);
+      const novaHora = sanitizeText(req.body?.novaHora, 10) || '08:00';
+      const motivo = sanitizeText(req.body?.motivo, 300);
+
+      if (!ISO_DATE_RE.test(novaData) || !HHMM_RE.test(novaHora) || !motivo) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Informe a nova data, horário e motivo do lote.',
+        });
+      }
+      const texto = `Lote Clínica: ${novaData} às ${novaHora} (${motivo})`;
+      commitRuntimeMutation(
+        (prev) => ({
+          ...prev,
+          jornadas: prev.jornadas.map((j) => {
+            if (
+              normalizeCnesServer(j.cnes) === cleanCnes &&
+              !j.laudoEntregue &&
+              (!oldDate || j.dataAgendada === oldDate)
+            ) {
+              affectedCount += 1;
+              return {
+                ...j,
+                statusClinica: 'REAGENDAMENTO_SOLICITADO',
+                propostaReagendamento: texto,
+                propostaPendente: {
+                  autor: 'CLINICA',
+                  novaData,
+                  novaHora,
+                  motivo,
+                  criadaEm: tsBr,
+                },
+                ultimaInteracaoAutor: 'CLINICA',
+                ultimaInteracaoEm: tsBr,
+                ultimaRespostaClinicaEm: nowIso,
+                comunicacaoAgendamento: [
+                  ...(j.comunicacaoAgendamento || []),
+                  {
+                    id: `MSG-${Date.now()}-${affectedCount}`,
+                    ts: tsBr,
+                    autor: 'CLINICA',
+                    tipo: 'PROPOSTA_CLINICA',
+                    mensagem: `Proposta em lote: ${motivo}`,
+                    dataSugerida: novaData,
+                    horaSugerida: novaHora,
+                  },
+                ],
+              };
+            }
+            return j;
+          }),
+        }),
+        {
+          evento: 'PROPOSTA_LOTE_CLINICA',
+          detalhe: `CNES ${cleanCnes} propôs nova data (${novaData}) para ${affectedCount} paciente(s)`,
+        }
+      );
+    } else if (action === 'ACCEPT_COUNTER') {
+      const jId = normalizeProtocolServer(req.body?.journeyId);
+      const target = runtimeStore.state.jornadas.find(
+        (j) => normalizeProtocolServer(j.id) === jId && normalizeCnesServer(j.cnes) === cleanCnes
+      );
+      if (!target || !target.propostaPendente) {
+        return res.status(404).json({
+          ok: false,
+          error: 'Contraproposta CIMES não encontrada para este protocolo.',
+        });
+      }
+      const prop = target.propostaPendente;
+      affectedCount = 1;
+      commitRuntimeMutation(
+        (prev) => ({
+          ...prev,
+          jornadas: prev.jornadas.map((j) =>
+            normalizeProtocolServer(j.id) === jId
+              ? {
+                  ...j,
+                  dataAgendada: prop.novaData,
+                  horaAgendada: prop.novaHora,
+                  statusClinica: 'ACEITO',
+                  propostaReagendamento: '',
+                  propostaPendente: null,
+                  ultimaInteracaoAutor: 'CLINICA',
+                  ultimaInteracaoEm: tsBr,
+                  ultimaRespostaClinicaEm: nowIso,
+                  historicoReagendamentos: [
+                    ...(j.historicoReagendamentos || []),
+                    {
+                      ts: tsBr,
+                      detalhe: `Clínica aceitou contraproposta da Central CIMES: ${prop.novaData} às ${prop.novaHora}`,
+                    },
+                  ],
+                  comunicacaoAgendamento: [
+                    ...(j.comunicacaoAgendamento || []),
+                    {
+                      id: `MSG-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                      ts: tsBr,
+                      autor: 'CLINICA',
+                      tipo: 'CONFIRMACAO',
+                      mensagem: `Clínica aceitou a contraproposta CIMES para ${prop.novaData} às ${prop.novaHora}.`,
+                      dataSugerida: prop.novaData,
+                      horaSugerida: prop.novaHora,
+                    },
+                  ],
+                }
+              : j
+          ),
+        }),
+        {
+          evento: 'CLINICA_ACEITOU_CONTRAPROPOSTA_CIMES',
+          detalhe: `Protocolo ${target.id} confirmado pela clínica para ${prop.novaData} às ${prop.novaHora}`,
+        }
+      );
+    } else if (action === 'SEND_MESSAGE') {
+      const jId = normalizeProtocolServer(req.body?.journeyId);
+      const message = sanitizeText(req.body?.message, 500);
+      if (!message) {
+        return res.status(400).json({ ok: false, error: 'Mensagem vazia.' });
+      }
+      const target = runtimeStore.state.jornadas.find(
+        (j) => normalizeProtocolServer(j.id) === jId && normalizeCnesServer(j.cnes) === cleanCnes
+      );
+      if (!target) {
+        return res.status(404).json({ ok: false, error: 'Protocolo não pertence a este CNES.' });
+      }
+      affectedCount = 1;
+      commitRuntimeMutation(
+        (prev) => ({
+          ...prev,
+          jornadas: prev.jornadas.map((j) =>
+            normalizeProtocolServer(j.id) === jId
+              ? {
+                  ...j,
+                  ultimaInteracaoAutor: 'CLINICA',
+                  ultimaInteracaoEm: tsBr,
+                  ultimaRespostaClinicaEm: nowIso,
+                  comunicacaoAgendamento: [
+                    ...(j.comunicacaoAgendamento || []),
+                    {
+                      id: `MSG-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                      ts: tsBr,
+                      autor: 'CLINICA',
+                      tipo: 'MENSAGEM',
+                      mensagem: message,
+                    },
+                  ],
+                }
+              : j
+          ),
+        }),
+        {
+          evento: 'MENSAGEM_CLINICA_PARA_CIMES',
+          detalhe: `Protocolo ${target.id} (CNES ${cleanCnes}): ${message}`,
+        }
+      );
+    } else if (action === 'LAUDO_UPLOADED') {
+      const jId = normalizeProtocolServer(req.body?.journeyId);
+      const fileName = sanitizeText(req.body?.fileName, 200) || `LAUDO_${jId}.pdf`;
+      const driveUrl = sanitizeText(req.body?.driveUrl, 400);
+      const target = runtimeStore.state.jornadas.find(
+        (j) => normalizeProtocolServer(j.id) === jId && normalizeCnesServer(j.cnes) === cleanCnes
+      );
+      if (!target) {
+        return res.status(404).json({ ok: false, error: 'Protocolo não pertence a este CNES.' });
+      }
+      affectedCount = 1;
+      commitRuntimeMutation(
+        (prev) => ({
+          ...prev,
+          jornadas: prev.jornadas.map((j) =>
+            normalizeProtocolServer(j.id) === jId
+              ? {
+                  ...j,
+                  laudoEntregue: true,
+                  laudoData: new Date().toISOString().slice(0, 10),
+                  laudoFileName: fileName,
+                  laudoDriveUrl: driveUrl || j.laudoDriveUrl,
+                  ultimaRespostaClinicaEm: nowIso,
+                }
+              : j
+          ),
+        }),
+        {
+          evento: 'LAUDO_CLINICO_PROTOCOLADO',
+          detalhe: `Laudo ${fileName} protocolado via Portal da Clínica para ${target.id}`,
+        }
+      );
+    } else if (action === 'UPDATE_PROFILE') {
+      const updates = req.body?.updates as Record<string, unknown> | undefined;
+      if (!updates || typeof updates !== 'object') {
+        return res.status(400).json({ ok: false, error: 'Dados de cadastro inválidos.' });
+      }
+      const nextWhats = sanitizeText(updates.whatsapp, 30).replace(/\D/g, '');
+      const nextCap = Math.max(1, Math.min(9999, Number(updates.capacidade) || prestador.capacidade || 30));
+      const rawSlots =
+        typeof updates.slotsLivres === 'number' && Number.isFinite(updates.slotsLivres)
+          ? Math.max(0, Math.min(nextCap, Math.floor(updates.slotsLivres)))
+          : Math.min(nextCap, prestador.slotsLivres ?? nextCap);
+
+      affectedCount = 1;
+      commitRuntimeMutation(
+        (prev) => ({
+          ...prev,
+          prestadores: prev.prestadores.map((p) =>
+            normalizeCnesServer(p.cnes) === cleanCnes
+              ? {
+                  ...p,
+                  nome: sanitizeText(updates.nome, 140) || p.nome,
+                  municipio: sanitizeText(updates.municipio, 80) || p.municipio,
+                  tipoNome: sanitizeText(updates.tipoNome, 100) || p.tipoNome,
+                  cnpj: sanitizeText(updates.cnpj, 30) || p.cnpj,
+                  whatsapp: nextWhats || p.whatsapp,
+                  email: sanitizeText(updates.email, 120),
+                  responsavelLegal: sanitizeText(updates.responsavelLegal, 120),
+                  numeroContrato: sanitizeText(updates.numeroContrato, 60),
+                  capacidade: nextCap,
+                  slotsLivres: rawSlots,
+                  horarioInicio: HHMM_RE.test(String(updates.horarioInicio || ''))
+                    ? String(updates.horarioInicio)
+                    : p.horarioInicio || '07:00',
+                  horarioFim: HHMM_RE.test(String(updates.horarioFim || ''))
+                    ? String(updates.horarioFim)
+                    : p.horarioFim || '18:00',
+                  status:
+                    updates.status === 'CREDENCIADO' ||
+                    updates.status === 'AGUARDANDO_JURIDICO' ||
+                    updates.status === 'BLOQUEADO_ANTI_GLOSA'
+                      ? updates.status
+                      : p.status,
+                }
+              : p
+          ),
+        }),
+        {
+          evento: 'CADASTRO_CNES_ATUALIZADO',
+          detalhe: `CNES ${cleanCnes} atualizado via Portal da Clínica (WhatsApp/Dados)`,
+        }
+      );
+    } else {
+      return res.status(400).json({ ok: false, error: 'Ação da clínica não reconhecida.' });
+    }
+
+    const updatedPrest = runtimeStore.state.prestadores.find(
+      (p) => normalizeCnesServer(p.cnes) === cleanCnes
+    );
+    const updatedJornadas = runtimeStore.state.jornadas.filter(
+      (j) => normalizeCnesServer(j.cnes) === cleanCnes
+    );
+    return res.json({
+      ok: true,
+      version: runtimeStore.version,
+      updatedAt: runtimeStore.updatedAt,
+      affectedCount,
+      prestador: updatedPrest,
+      jornadas: updatedJornadas,
+    });
+  });
 
   // 1. Safe runtime Maps API key config endpoint for @vis.gl/react-google-maps
   app.get('/api/maps-config', (_req: Request, res: Response) => {

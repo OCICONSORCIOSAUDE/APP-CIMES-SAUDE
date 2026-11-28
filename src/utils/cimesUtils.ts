@@ -629,7 +629,8 @@ export function buildWhatsAppClinicMessage(
   magicLink: string;
 } {
   const basePortal = getPublicPortalBaseUrl();
-  const magicLink = `${basePortal}?lote_cnes=${encodeURIComponent(j.cnes)}`;
+  const normCnes = normalizeCnes7(j.cnes) || j.cnes;
+  const magicLink = `${basePortal}?lote_cnes=${encodeURIComponent(normCnes)}&protocolo=${encodeURIComponent(j.id)}`;
   const clinicaNome = prest ? prest.nome : 'Unidade Credenciada';
 
   if (stageCode === 'LAUDO_CRITICO' || stageCode === 'LAUDO_COBRANCA') {

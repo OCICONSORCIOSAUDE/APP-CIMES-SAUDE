@@ -99,6 +99,13 @@ export const TabSLA: React.FC<TabSLAProps> = ({
     });
   }, [journeyWithAlerts]);
 
+  const patientActionItems = useMemo(() => {
+    return journeyWithAlerts.filter(
+      ({ journey: j }) =>
+        !j.laudoEntregue && j.statusConfirmacao === 'REAGENDAMENTO_SOLICITADO'
+    );
+  }, [journeyWithAlerts]);
+
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     return journeyWithAlerts.filter(({ journey: j, alerts }) => {
@@ -342,6 +349,77 @@ export const TabSLA: React.FC<TabSLAProps> = ({
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+
+      {/* INSTANT BIDIRECTIONAL ALERT: PATIENT RESCHEDULE REQUESTS FROM MOBILE PORTAL */}
+      {patientActionItems.length > 0 && (
+        <div
+          role="region"
+          aria-label="Retorno instantâneo de pacientes"
+          className="bg-sky-50 border border-sky-300 rounded-xl p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <PhoneCall className="w-5 h-5 text-sky-800 shrink-0 mt-0.5" />
+              <div>
+                <div className="text-xs font-bold text-sky-950">
+                  Retorno de Pacientes — Portal Zero CID ({patientActionItems.length} pedido(s) de nova data / TFD)
+                </div>
+                <p className="text-xs text-sky-900 mt-0.5">
+                  Beneficiários responderam pelo link WhatsApp solicitando ajuste de data ou
+                  transporte TFD. Reagende na Ficha 360° ou confirme novo horário pelo WhatsApp.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('REAGENDAMENTO')}
+              className="px-3 py-1.5 rounded-lg bg-white border border-sky-300 hover:bg-sky-100 text-sky-950 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Filtrar Pedidos ({patientActionItems.length})
+            </button>
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+            {patientActionItems.map(({ journey: j, prest }) => (
+              <div
+                key={j.id}
+                className="bg-white border border-sky-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono font-bold text-navy-900">{j.id}</span>
+                    <span className="text-slate-400">·</span>
+                    <span className="font-semibold text-slate-900 truncate">{j.paciente}</span>
+                    <span className="text-[11px] text-slate-500">({j.municipio}/MG)</span>
+                  </div>
+                  <div className="text-[11px] text-sky-900 mt-0.5">
+                    {j.propostaReagendamento || 'Solicitou ajuste de data pelo Portal do Paciente'}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    {prest ? prest.nome : `CNES ${j.cnes}`} · Atual: {j.dataAgendada || '-'}{' '}
+                    {j.horaAgendada || '08:00'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onOpenFull360(j.id)}
+                    className="px-2.5 py-1.5 rounded-lg bg-navy-900 hover:bg-navy-800 text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    Reagendar / 360°
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onWhatsAppPatient(j.id)}
+                    className="px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    WhatsApp
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}

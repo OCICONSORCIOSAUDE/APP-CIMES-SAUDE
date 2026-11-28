@@ -210,6 +210,8 @@ export interface JornadaOCI {
   comunicacaoAgendamento?: SchedulingMessage[];
   ultimaInteracaoAutor?: SchedulingMessageAuthor;
   ultimaInteracaoEm?: string;
+  ultimaRespostaPacienteEm?: string;
+  ultimaRespostaClinicaEm?: string;
   lembretesPacienteCount?: number;
   lembretesClinicaCount?: number;
   ultimoLembretePaciente?: string;
@@ -345,3 +347,21 @@ export interface WhatsAppPreviewPayload {
   magicLinkLabel?: string;
   onOpenMagicLink?: () => void;
 }
+
+export interface PatientPortalView {
+  id: string;
+  primeiroNome: string;
+  municipio: string;
+  dataAgendada: string;
+  horaAgendada: string;
+  statusConfirmacao: PatientConfirmStatus;
+  propostaReagendamento?: string;
+  updatedAt?: string;
+  prestador?: {
+    cnes: string;
+    nome: string;
+    endereco?: string;
+    municipio: string;
+  };
+}
+
