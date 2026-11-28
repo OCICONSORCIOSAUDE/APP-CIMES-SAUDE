@@ -3835,8 +3835,16 @@ export function App() {
       {/* =================================================================== */}
       {persona === 'paciente' && (
         <PortalPaciente
-          journey={lockedExternalMode === 'paciente' ? undefined : activePatientJourney}
-          prestador={lockedExternalMode === 'paciente' ? undefined : activePatientPrestador}
+          journey={
+            lockedExternalMode === 'paciente' && patientPortalView
+              ? undefined
+              : activePatientJourney
+          }
+          prestador={
+            lockedExternalMode === 'paciente' && patientPortalView
+              ? undefined
+              : activePatientPrestador
+          }
           portalView={lockedExternalMode === 'paciente' ? patientPortalView : null}
           protocolId={activePatientProtocol}
           isLoading={lockedExternalMode === 'paciente' ? patientPortalLoading : false}

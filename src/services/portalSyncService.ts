@@ -28,6 +28,7 @@ export interface PatientPortalApiResponse {
   ok: boolean;
   version: number;
   portalView?: PatientPortalView;
+  backendUnavailable?: boolean;
   error?: string;
 }
 
@@ -39,7 +40,13 @@ export interface ClinicPortalApiResponse {
   prestadoresResumo?: Array<{ cnes: string; nome: string; municipio: string; status: string }>;
   jornadas?: JornadaOCI[];
   affectedCount?: number;
+  backendUnavailable?: boolean;
   error?: string;
+}
+
+function isJsonResponse(res: Response): boolean {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  return ct.includes('application/json');
 }
 
 export async function fetchServerState(sinceVersion?: number): Promise<ServerStateSyncResponse | null> {
@@ -53,7 +60,7 @@ export async function fetchServerState(sinceVersion?: number): Promise<ServerSta
       cache: 'no-store',
       headers: { Accept: 'application/json' },
     });
-    if (!res.ok) return null;
+    if (!res.ok || !isJsonResponse(res)) return null;
     return (await res.json()) as ServerStateSyncResponse;
   } catch {
     return null;
@@ -70,7 +77,7 @@ export async function pushServerState(
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ state, baseVersion }),
     });
-    if (!res.ok) return null;
+    if (!res.ok || !isJsonResponse(res)) return null;
     return (await res.json()) as ServerStatePushResponse;
   } catch {
     return null;
@@ -88,6 +95,9 @@ export async function fetchPatientPortalView(protocolo: string): Promise<Patient
       cache: 'no-store',
       headers: { Accept: 'application/json' },
     });
+    if (!isJsonResponse(res)) {
+      return { ok: false, version: 0, backendUnavailable: true };
+    }
     const data = (await res.json().catch(() => ({}))) as PatientPortalApiResponse;
     if (!res.ok) {
       return {
@@ -101,6 +111,7 @@ export async function fetchPatientPortalView(protocolo: string): Promise<Patient
     return {
       ok: false,
       version: 0,
+      backendUnavailable: true,
       error: 'Sem conexão com a Central CIMES. Tente novamente em instantes.',
     };
   }
@@ -119,6 +130,9 @@ export async function submitPatientPortalResponse(
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify(payload),
     });
+    if (!isJsonResponse(res)) {
+      return { ok: false, version: 0, backendUnavailable: true };
+    }
     const data = (await res.json().catch(() => ({}))) as PatientPortalApiResponse;
     if (!res.ok) {
       return {
@@ -132,6 +146,7 @@ export async function submitPatientPortalResponse(
     return {
       ok: false,
       version: 0,
+      backendUnavailable: true,
       error: 'Falha de conexão ao enviar resposta para a Central CIMES.',
     };
   }
@@ -145,6 +160,9 @@ export async function fetchClinicPortalView(cnes: string): Promise<ClinicPortalA
       cache: 'no-store',
       headers: { Accept: 'application/json' },
     });
+    if (!isJsonResponse(res)) {
+      return { ok: false, version: 0, updatedAt: '', backendUnavailable: true };
+    }
     const data = (await res.json().catch(() => ({}))) as ClinicPortalApiResponse;
     if (!res.ok) {
       return {
@@ -160,6 +178,7 @@ export async function fetchClinicPortalView(cnes: string): Promise<ClinicPortalA
       ok: false,
       version: 0,
       updatedAt: '',
+      backendUnavailable: true,
       error: 'Sem conexão com a Central CIMES.',
     };
   }
@@ -192,6 +211,9 @@ export async function submitClinicPortalResponse(
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify(payload),
     });
+    if (!isJsonResponse(res)) {
+      return { ok: false, version: 0, updatedAt: '', backendUnavailable: true };
+    }
     const data = (await res.json().catch(() => ({}))) as ClinicPortalApiResponse;
     if (!res.ok) {
       return {
@@ -207,6 +229,7 @@ export async function submitClinicPortalResponse(
       ok: false,
       version: 0,
       updatedAt: '',
+      backendUnavailable: true,
       error: 'Falha de conexão ao comunicar com a Central CIMES.',
     };
   }

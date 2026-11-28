@@ -99,16 +99,20 @@ let googleProviderInstance: GoogleAuthProvider | null = null;
 
 function getFirebaseAuthAndProvider() {
   if (!isBrowser) return { auth: null, provider: null };
-  if (!firebaseAuthInstance) {
-    const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-    firebaseAuthInstance = getAuth(app);
+  try {
+    if (!firebaseAuthInstance) {
+      const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+      firebaseAuthInstance = getAuth(app);
+    }
+    if (!googleProviderInstance) {
+      const provider = new GoogleAuthProvider();
+      WORKSPACE_SCOPES.forEach((scope) => provider.addScope(scope));
+      googleProviderInstance = provider;
+    }
+    return { auth: firebaseAuthInstance, provider: googleProviderInstance };
+  } catch {
+    return { auth: null, provider: null };
   }
-  if (!googleProviderInstance) {
-    const provider = new GoogleAuthProvider();
-    WORKSPACE_SCOPES.forEach((scope) => provider.addScope(scope));
-    googleProviderInstance = provider;
-  }
-  return { auth: firebaseAuthInstance, provider: googleProviderInstance };
 }
 
 // Flag to indicate if we are in the middle of a sign-in flow.
