@@ -1817,6 +1817,38 @@ export function buildWhatsAppCimesReplyMessage(
   };
 }
 
+export function buildWhatsAppPatientReplyToCimes(view: {
+  id: string;
+  primeiroNome: string;
+  municipio: string;
+  dataAgendada: string;
+  horaAgendada: string;
+  statusConfirmacao: 'PENDENTE' | 'CONFIRMADO' | 'REAGENDAMENTO_SOLICITADO';
+  propostaReagendamento?: string;
+}): {
+  message: string;
+  phone: string;
+  waUrl: string;
+} {
+  const phone = '38999003600';
+  const acao =
+    view.statusConfirmacao === 'CONFIRMADO'
+      ? `CONFIRMO MINHA PRESENÇA para o atendimento do dia ${view.dataAgendada || '-'} às ${view.horaAgendada || '08:00'}.`
+      : view.statusConfirmacao === 'REAGENDAMENTO_SOLICITADO'
+      ? `SOLICITO AJUSTE DE DATA/TRANSPORTE TFD: ${view.propostaReagendamento || 'preciso de nova data'}.`
+      : `Estou entrando em contato sobre o agendamento do dia ${view.dataAgendada || '-'} às ${view.horaAgendada || '08:00'}.`;
+
+  // Política Zero CID: nenhuma menção a diagnóstico, CID-10, CNS ou CPF
+  const message =
+    `Olá, equipe *CIMES (Salinas/MG)*!\n\n` +
+    `Sou *${view.primeiroNome}* (${view.municipio}/MG), protocolo *${view.id}*.\n` +
+    `${acao}\n\n` +
+    `Enviado pelo Portal do Beneficiário SUS — CIMES Conecta 360.`;
+
+  const waUrl = `https://wa.me/55${phone}?text=${encodeURIComponent(message)}`;
+  return { message, phone, waUrl };
+}
+
 /* -------------------------------------------------------------------------- */
 /* GESTÃO COMPLETA DE CREDENCIADOS (WHATSAPP, CONTATOS, VAGAS & STATUS)       */
 /* -------------------------------------------------------------------------- */

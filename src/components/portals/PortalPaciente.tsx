@@ -11,6 +11,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { JornadaOCI, PatientPortalView, PrestadorCNES } from '../../types/cimes';
+import { buildWhatsAppPatientReplyToCimes } from '../../utils/cimesUtils';
 
 interface PortalPacienteProps {
   journey?: JornadaOCI;
@@ -133,6 +134,7 @@ export const PortalPaciente: React.FC<PortalPacienteProps> = ({
   const primeiroNome = resolved.primeiroNome;
   const isConfirmed = resolved.statusConfirmacao === 'CONFIRMADO';
   const isRescheduleRequested = resolved.statusConfirmacao === 'REAGENDAMENTO_SOLICITADO';
+  const cimesReceipt = buildWhatsAppPatientReplyToCimes(resolved);
 
   const handleRescheduleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -222,26 +224,46 @@ export const PortalPaciente: React.FC<PortalPacienteProps> = ({
 
         {/* Status Banner */}
         {isConfirmed && (
-          <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex items-start gap-3">
-            <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
-            <div className="text-xs text-emerald-950">
-              <div className="font-bold">Presença confirmada e registrada na Central CIMES</div>
-              <p className="mt-0.5 text-emerald-800">
-                Sua vaga está garantida. Caso precise do transporte sanitário (TFD), apresente este
-                protocolo na Secretaria de Saúde de {resolved.municipio}.
-              </p>
+          <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 space-y-2.5">
+            <div className="flex items-start gap-3">
+              <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+              <div className="text-xs text-emerald-950">
+                <div className="font-bold">Presença confirmada e registrada na Central CIMES</div>
+                <p className="mt-0.5 text-emerald-800">
+                  Sua vaga está garantida. Caso precise do transporte sanitário (TFD), apresente este
+                  protocolo na Secretaria de Saúde de {resolved.municipio}.
+                </p>
+              </div>
             </div>
+            <a
+              href={cimesReceipt.waUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full py-2 px-3 rounded-lg bg-white border border-emerald-300 hover:bg-emerald-100 text-emerald-900 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+            >
+              Enviar Comprovante no WhatsApp do CIMES (Opcional)
+            </a>
           </div>
         )}
 
         {isRescheduleRequested && (
-          <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-950">
-            <div className="font-bold">Solicitação de nova data enviada à Central CIMES</div>
-            <p className="mt-0.5 text-amber-900">{resolved.propostaReagendamento}</p>
-            <p className="mt-1 text-amber-800">
-              Nossa equipe de acolhimento do CIMES já recebeu seu pedido e confirmará o novo
-              horário pelo seu WhatsApp.
-            </p>
+          <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-2.5 text-xs text-amber-950">
+            <div>
+              <div className="font-bold">Solicitação de nova data enviada à Central CIMES</div>
+              <p className="mt-0.5 text-amber-900">{resolved.propostaReagendamento}</p>
+              <p className="mt-1 text-amber-800">
+                Nossa equipe de acolhimento do CIMES já recebeu seu pedido e confirmará o novo
+                horário pelo seu WhatsApp.
+              </p>
+            </div>
+            <a
+              href={cimesReceipt.waUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full py-2 px-3 rounded-lg bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+            >
+              Enviar Pedido Também no WhatsApp do CIMES (Opcional)
+            </a>
           </div>
         )}
 

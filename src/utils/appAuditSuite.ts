@@ -6,6 +6,7 @@ import {
   buildWhatsAppCimesReplyMessage,
   buildWhatsAppClinicMessage,
   buildWhatsAppPatientMessage,
+  buildWhatsAppPatientReplyToCimes,
   calculateClinicalPriorityScore,
   computeLeanFlowMetrics,
   computeLeanPerformanceByProvider,
@@ -1097,6 +1098,43 @@ export async function runFullAppAuditSuite(
           (mergedAfterStale?.comunicacaoAgendamento?.length || 0) >= 2,
         detail:
           'Respostas do paciente e da clínica preservadas integralmente mesmo após envio concorrente do operador',
+      });
+
+      // S8-05: Comprovante Zero CID Paciente → Central CIMES (fallback contingência / GitHub Pages)
+      const waConfirm = buildWhatsAppPatientReplyToCimes({
+        id: testProtocolId,
+        primeiroNome: 'JOAO',
+        municipio: 'Salinas',
+        dataAgendada: '2026-12-15',
+        horaAgendada: '09:00',
+        statusConfirmacao: 'CONFIRMADO',
+      });
+      const waResched = buildWhatsAppPatientReplyToCimes({
+        id: testProtocolId,
+        primeiroNome: 'JOAO',
+        municipio: 'Salinas',
+        dataAgendada: '2026-12-15',
+        horaAgendada: '09:00',
+        statusConfirmacao: 'REAGENDAMENTO_SOLICITADO',
+        propostaReagendamento: 'Paciente solicitou 2026-12-18 · Tarde (Ajuste TFD)',
+      });
+      const forbiddenReplyRegex = /\bCID\b|C[aâ]ncer|Neoplasia|Carcinoma|Tumor|Oncologia|\bC\d{2}\b|701122334455667|111\.222\.333-44/i;
+      const replyZeroCidOk =
+        waConfirm.waUrl.startsWith('https://wa.me/5538999003600?text=') &&
+        waResched.waUrl.startsWith('https://wa.me/5538999003600?text=') &&
+        waConfirm.message.includes(testProtocolId) &&
+        waResched.message.includes('2026-12-18') &&
+        !forbiddenReplyRegex.test(waConfirm.message) &&
+        !forbiddenReplyRegex.test(waResched.message);
+
+      s8Tests.push({
+        id: 'S8-05',
+        suiteId: 'multi_dispositivo_sync',
+        label: 'Comprovante Paciente → CIMES (Zero CID & Fallback Contingência / GitHub Pages)',
+        passed: replyZeroCidOk,
+        detail: replyZeroCidOk
+          ? 'Link wa.me institucional validado para Confirmação e Reagendamento com 0 exposição de CID/CNS/CPF'
+          : 'Falha na geração ou conformidade Zero CID do comprovante de retorno ao CIMES',
       });
 
       // Restore original server state cleanly

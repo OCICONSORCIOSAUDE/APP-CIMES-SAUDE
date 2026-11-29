@@ -227,6 +227,10 @@ export function App() {
 
   // Cross-Device Real-Time Server Sync State
   const serverVersionRef = useRef<number>(0);
+  const staticHostDetectedRef = useRef<boolean>(
+    typeof window !== 'undefined' && /\.github\.io$/i.test(window.location.hostname || '')
+  );
+  const syncChannelRef = useRef<BroadcastChannel | null>(null);
   const lockedExternalModeRef = useRef<null | 'clinica' | 'paciente' | 'edital'>(null);
   const stateRef = useRef<CimesState>(state);
   useEffect(() => {
@@ -297,10 +301,70 @@ export function App() {
     [notify]
   );
 
+  const notifyIncomingPortalDiffs = useCallback(
+    (prevState: CimesState, nextNormalized: CimesState) => {
+      if (lockedExternalModeRef.current !== null) return;
+      for (const nj of nextNormalized.jornadas) {
+        const pj = prevState.jornadas.find((x) => x.id === nj.id);
+        if (!pj) continue;
+        if (nj.statusConfirmacao !== pj.statusConfirmacao) {
+          if (nj.statusConfirmacao === 'CONFIRMADO') {
+            notify(
+              `Resposta do Paciente recebida: ${nj.paciente} (${nj.id}) confirmou presença!`,
+              'success'
+            );
+          } else if (nj.statusConfirmacao === 'REAGENDAMENTO_SOLICITADO') {
+            notify(
+              `Retorno do Paciente (${nj.id}): ${nj.propostaReagendamento || 'solicitou nova data / TFD'}.`,
+              'info'
+            );
+          }
+        }
+        if (
+          nj.statusClinica !== pj.statusClinica ||
+          (nj.comunicacaoAgendamento?.length || 0) > (pj.comunicacaoAgendamento?.length || 0)
+        ) {
+          if (nj.ultimaInteracaoAutor === 'CLINICA') {
+            if (nj.statusClinica === 'ACEITO') {
+              notify(
+                `Retorno da Clínica recebido: agendamento ${nj.id} (${nj.paciente}) confirmado!`,
+                'success'
+              );
+            } else if (nj.statusClinica === 'REAGENDAMENTO_SOLICITADO') {
+              notify(
+                `Nova proposta da Clínica recebida (${nj.id}): ${nj.propostaReagendamento || 'verifique na Esteira Lean'}.`,
+                'info'
+              );
+            } else {
+              notify(`Nova mensagem da Clínica recebida no protocolo ${nj.id}.`, 'info');
+            }
+          }
+        }
+      }
+    },
+    [notify]
+  );
+
   const syncStateToServer = useCallback((nextState: CimesState) => {
+    // On static hosts (e.g. GitHub Pages) push silently to Apps Script if configured
+    if (staticHostDetectedRef.current) {
+      const cfg = getStoredCloudConfig();
+      if (cfg.url) {
+        void fetch(cfg.url, {
+          method: 'POST',
+          body: JSON.stringify({ token: cfg.token, state: nextState }),
+        }).catch(() => {
+          // silent fallback
+        });
+      }
+      return;
+    }
     if (lockedExternalModeRef.current !== null) return;
     void pushServerState(nextState, serverVersionRef.current).then((res) => {
-      if (res && res.ok) {
+      if (!res) {
+        return;
+      }
+      if (res.ok) {
         serverVersionRef.current = res.version;
         if (res.state && Array.isArray(res.state.jornadas)) {
           const normalizedMerged: CimesState = {
@@ -313,7 +377,6 @@ export function App() {
               normalizeJourneyCommunication
             ),
           };
-          // If server preserved a newer patient/clinic response during merge, reflect it immediately
           const serverHadNewerResponse = normalizedMerged.jornadas.some((sj) => {
             const localJ = nextState.jornadas.find((lj) => lj.id === sj.id);
             if (!localJ) return false;
@@ -363,15 +426,19 @@ export function App() {
         } catch {
           // ignore quota error
         }
+        try {
+          syncChannelRef.current?.postMessage({ type: 'STATE_UPDATE', state: withSla });
+        } catch {
+          // ignore BroadcastChannel unavailable
+        }
         return withSla;
       });
-      // Push to shared server state immediately so mobile phones & clinics see changes in real time
+      // Push to shared server state or Apps Script immediately
       setTimeout(() => {
         if (committedSnapshot) {
           syncStateToServer(committedSnapshot);
         }
       }, 0);
-      // Sem sobrescrita silenciosa: marca pendência para sincronização confirmada pelo operador
       setHasUnsyncedChanges(true);
     },
     [syncStateToServer]
@@ -850,11 +917,20 @@ export function App() {
   const loadExternalPatientView = useCallback(async (protocolo: string, showSpinner = false) => {
     const cleanId = normalizeProtocolId(protocolo);
     if (!cleanId) return;
+    if (staticHostDetectedRef.current) {
+      setPatientPortalError(null);
+      setPatientPortalLoading(false);
+      return;
+    }
     if (showSpinner) setPatientPortalLoading(true);
     const res = await fetchPatientPortalView(cleanId);
     if (res.ok && res.portalView) {
       serverVersionRef.current = res.version;
       setPatientPortalView(res.portalView);
+      setPatientPortalError(null);
+    } else if (res.backendUnavailable) {
+      staticHostDetectedRef.current = true;
+      setPatientPortalView(null);
       setPatientPortalError(null);
     } else {
       setPatientPortalError(res.error || 'Agendamento não localizado na central do Consórcio CIMES.');
@@ -864,8 +940,12 @@ export function App() {
 
   const loadExternalClinicView = useCallback(async (cnes: string) => {
     const cleanCnes = normalizeCnes7(cnes);
-    if (!cleanCnes) return;
+    if (!cleanCnes || staticHostDetectedRef.current) return;
     const res = await fetchClinicPortalView(cleanCnes);
+    if (res.backendUnavailable) {
+      staticHostDetectedRef.current = true;
+      return;
+    }
     if (res.ok && res.prestador && Array.isArray(res.jornadas)) {
       serverVersionRef.current = res.version;
       setState((prev) => {
@@ -925,14 +1005,16 @@ export function App() {
       void loadExternalPatientView(cleanProtocol, true);
     }
 
-    // Only Operator Central syncs full consortium state with server & Apps Script
-    if (detectedExternalMode === null) {
+    // Operator Central syncs full consortium state with Express server (when running)
+    if (detectedExternalMode === null && !staticHostDetectedRef.current) {
       void fetchServerState().then((remote) => {
-        if (!remote || !remote.state || !Array.isArray(remote.state.jornadas)) return;
+        if (!remote || !remote.state || !Array.isArray(remote.state.jornadas)) {
+          staticHostDetectedRef.current = true;
+          return;
+        }
         serverVersionRef.current = remote.version;
         const local = stateRef.current;
 
-        // Union-merge local protocols not yet pushed to server with server's live state
         const remoteIds = new Set(remote.state.jornadas.map((j) => normalizeProtocolId(j.id)));
         const localOnlyJornadas = local.jornadas.filter(
           (j) => !remoteIds.has(normalizeProtocolId(j.id))
@@ -962,7 +1044,6 @@ export function App() {
         }
         setState(mergedInitial);
 
-        // If desktop had newer local records not yet on server, publish them immediately
         if (localOnlyJornadas.length > 0 || localOnlyPrest.length > 0 || remote.version <= 1) {
           void pushServerState(mergedInitial, remote.version).then((pushed) => {
             if (pushed && pushed.ok) {
@@ -971,37 +1052,42 @@ export function App() {
           });
         }
       });
+    }
 
-      const cfg = getStoredCloudConfig();
-      if (cfg.url) {
-        fetch(`${cfg.url}?token=${encodeURIComponent(cfg.token)}`)
-          .then((r) => r.json())
-          .then((data) => {
-            if (data && !data.empty && !data.erro && Array.isArray(data.prestadores)) {
-              setState((prev) => {
-                const merged: CimesState = {
-                  ...prev,
-                  ...data,
-                  reminderConfig: {
-                    ...DEFAULT_REMINDER_CONFIG,
-                    ...(data.reminderConfig || prev.reminderConfig || {}),
-                  },
-                  jornadas: recalculateSLAForJourneys(data.jornadas || prev.jornadas).map(
-                    normalizeJourneyCommunication
-                  ),
-                };
+    // Optional Apps Script pull (works on static GitHub Pages & Cloud Run when configured)
+    const cfg = getStoredCloudConfig();
+    if (cfg.url && (detectedExternalMode === null || staticHostDetectedRef.current)) {
+      fetch(`${cfg.url}?token=${encodeURIComponent(cfg.token)}`)
+        .then((r) => r.json())
+        .then((data) => {
+          if (data && !data.empty && !data.erro && Array.isArray(data.prestadores)) {
+            setState((prev) => {
+              const merged: CimesState = {
+                ...prev,
+                ...data,
+                reminderConfig: {
+                  ...DEFAULT_REMINDER_CONFIG,
+                  ...(data.reminderConfig || prev.reminderConfig || {}),
+                },
+                jornadas: recalculateSLAForJourneys(data.jornadas || prev.jornadas).map(
+                  normalizeJourneyCommunication
+                ),
+              };
+              try {
                 localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-                return merged;
-              });
-              setCloudStatusText(
-                `Base carregada da Planilha Google às ${new Date().toLocaleTimeString('pt-BR')}.`
-              );
-            }
-          })
-          .catch(() => {
-            // stay on local data silently
-          });
-      }
+              } catch {
+                // ignore
+              }
+              return merged;
+            });
+            setCloudStatusText(
+              `Base carregada da Planilha Google às ${new Date().toLocaleTimeString('pt-BR')}.`
+            );
+          }
+        })
+        .catch(() => {
+          // stay on local data silently
+        });
     }
 
     const unsubscribeAuth = initWorkspaceAuth(
@@ -1018,25 +1104,28 @@ export function App() {
     const onQuotaExceeded = () => setQuotaExceeded(true);
     window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
 
-    // Real-time synchronization across browser tabs (e.g. Central CIMES <-> Clinic ?lote_cnes= tab)
+    const applyCrossTabState = (parsed: CimesState) => {
+      if (!parsed || !Array.isArray(parsed.jornadas)) return;
+      const prevState = stateRef.current;
+      const nextNormalized: CimesState = {
+        ...prevState,
+        ...parsed,
+        reminderConfig: {
+          ...DEFAULT_REMINDER_CONFIG,
+          ...(parsed.reminderConfig || prevState.reminderConfig || {}),
+        },
+        jornadas: recalculateSLAForJourneys(parsed.jornadas).map(normalizeJourneyCommunication),
+      };
+      notifyIncomingPortalDiffs(prevState, nextNormalized);
+      setState(nextNormalized);
+    };
+
+    // Real-time bidirectional sync across ALL browser tabs (Central CIMES <-> Patient <-> Clinic)
     const onStorageSync = (e: StorageEvent) => {
-      if (lockedExternalModeRef.current !== null) return;
       if (e.key === STORAGE_KEY && e.newValue) {
         try {
-          const parsed = JSON.parse(e.newValue);
-          if (parsed && Array.isArray(parsed.jornadas)) {
-            setState((prev) => ({
-              ...prev,
-              ...parsed,
-              reminderConfig: {
-                ...DEFAULT_REMINDER_CONFIG,
-                ...(parsed.reminderConfig || prev.reminderConfig || {}),
-              },
-              jornadas: recalculateSLAForJourneys(parsed.jornadas).map(
-                normalizeJourneyCommunication
-              ),
-            }));
-          }
+          const parsed = JSON.parse(e.newValue) as CimesState;
+          applyCrossTabState(parsed);
         } catch {
           // ignore malformed storage event
         }
@@ -1044,17 +1133,37 @@ export function App() {
     };
     window.addEventListener('storage', onStorageSync);
 
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        bc = new BroadcastChannel('CIMES_CONECTA_360_SYNC');
+        syncChannelRef.current = bc;
+        bc.onmessage = (evt: MessageEvent) => {
+          if (evt.data?.type === 'STATE_UPDATE' && evt.data?.state) {
+            applyCrossTabState(evt.data.state as CimesState);
+          }
+        };
+      } catch {
+        bc = null;
+      }
+    }
+
     return () => {
       unsubscribeAuth();
       window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
       window.removeEventListener('storage', onStorageSync);
+      if (bc) {
+        bc.close();
+        syncChannelRef.current = null;
+      }
     };
-  }, [loadExternalClinicView, loadExternalPatientView]);
+  }, [loadExternalClinicView, loadExternalPatientView, notifyIncomingPortalDiffs]);
 
   // Continuous Cross-Device Live Polling (Central CIMES <-> Patient Phone <-> Clinic Portal)
   useEffect(() => {
     if (lockedExternalMode === 'paciente' && activePatientProtocol) {
       const timer = window.setInterval(() => {
+        if (staticHostDetectedRef.current) return;
         void loadExternalPatientView(activePatientProtocol, false);
       }, 5000);
       return () => window.clearInterval(timer);
@@ -1062,6 +1171,7 @@ export function App() {
 
     if (lockedExternalMode === 'clinica' && lockedClinicCnes) {
       const timer = window.setInterval(() => {
+        if (staticHostDetectedRef.current) return;
         void loadExternalClinicView(lockedClinicCnes);
       }, 3000);
       return () => window.clearInterval(timer);
@@ -1069,8 +1179,43 @@ export function App() {
 
     if (lockedExternalMode === null) {
       const timer = window.setInterval(() => {
+        if (staticHostDetectedRef.current) {
+          // Static host (e.g. GitHub Pages): poll Apps Script if configured
+          const cfg = getStoredCloudConfig();
+          if (!cfg.url) return;
+          void fetch(`${cfg.url}?token=${encodeURIComponent(cfg.token)}`)
+            .then((r) => r.json())
+            .then((data) => {
+              if (!data || data.empty || data.erro || !Array.isArray(data.jornadas)) return;
+              const prevState = stateRef.current;
+              const nextNormalized: CimesState = {
+                ...prevState,
+                ...data,
+                reminderConfig: {
+                  ...DEFAULT_REMINDER_CONFIG,
+                  ...(data.reminderConfig || prevState.reminderConfig || {}),
+                },
+                jornadas: recalculateSLAForJourneys(data.jornadas).map(
+                  normalizeJourneyCommunication
+                ),
+              };
+              notifyIncomingPortalDiffs(prevState, nextNormalized);
+              try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(nextNormalized));
+              } catch {
+                // ignore
+              }
+              setState(nextNormalized);
+            })
+            .catch(() => {
+              // ignore transient network error
+            });
+          return;
+        }
+
         void fetchServerState(serverVersionRef.current).then((remote) => {
-          if (!remote || !remote.changed || !remote.state || !Array.isArray(remote.state.jornadas)) {
+          if (!remote) return;
+          if (!remote.changed || !remote.state || !Array.isArray(remote.state.jornadas)) {
             return;
           }
           if (remote.version <= serverVersionRef.current) return;
@@ -1088,44 +1233,7 @@ export function App() {
             ),
           };
 
-          // Detect new responses from external Patient or Clinic devices and alert Operator instantly
-          for (const nj of nextNormalized.jornadas) {
-            const pj = prevState.jornadas.find((x) => x.id === nj.id);
-            if (!pj) continue;
-            if (nj.statusConfirmacao !== pj.statusConfirmacao) {
-              if (nj.statusConfirmacao === 'CONFIRMADO') {
-                notify(
-                  `Resposta do Paciente recebida: ${nj.paciente} (${nj.id}) confirmou presença pelo celular!`,
-                  'success'
-                );
-              } else if (nj.statusConfirmacao === 'REAGENDAMENTO_SOLICITADO') {
-                notify(
-                  `Retorno do Paciente (${nj.id}): ${nj.propostaReagendamento || 'solicitou nova data / TFD'}.`,
-                  'info'
-                );
-              }
-            }
-            if (
-              nj.statusClinica !== pj.statusClinica ||
-              (nj.comunicacaoAgendamento?.length || 0) > (pj.comunicacaoAgendamento?.length || 0)
-            ) {
-              if (nj.ultimaInteracaoAutor === 'CLINICA') {
-                if (nj.statusClinica === 'ACEITO') {
-                  notify(
-                    `Retorno da Clínica recebido: agendamento ${nj.id} (${nj.paciente}) confirmado!`,
-                    'success'
-                  );
-                } else if (nj.statusClinica === 'REAGENDAMENTO_SOLICITADO') {
-                  notify(
-                    `Nova proposta da Clínica recebida (${nj.id}): ${nj.propostaReagendamento || 'verifique na Esteira Lean'}.`,
-                    'info'
-                  );
-                } else {
-                  notify(`Nova mensagem da Clínica recebida no protocolo ${nj.id}.`, 'info');
-                }
-              }
-            }
-          }
+          notifyIncomingPortalDiffs(prevState, nextNormalized);
 
           try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(nextNormalized));
@@ -1144,7 +1252,7 @@ export function App() {
     lockedClinicCnes,
     loadExternalPatientView,
     loadExternalClinicView,
-    notify,
+    notifyIncomingPortalDiffs,
   ]);
 
   // Automatic urgent notification when any patient hits the Critical Delay (<=48h) threshold
@@ -1807,37 +1915,39 @@ export function App() {
     reader.readAsText(file, 'ISO-8859-1');
   };
 
-  const handleSaveCNESFicha = (cnes: string, updates: PrestadorUpdatePayload) => {
+  const handleSaveCNESFicha = async (cnes: string, updates: PrestadorUpdatePayload) => {
     const waCheck = validateWhatsAppNumber(updates.whatsapp);
     if (!waCheck.valid) {
       notify(waCheck.error || 'WhatsApp inválido.', 'error');
       return;
     }
     const cleanCnes = normalizeCnes7(cnes);
-    if (lockedExternalMode === 'clinica') {
-      void submitClinicPortalResponse(cleanCnes, {
+    if (lockedExternalMode === 'clinica' && !staticHostDetectedRef.current) {
+      const res = await submitClinicPortalResponse(cleanCnes, {
         action: 'UPDATE_PROFILE',
         updates,
-      }).then((res) => {
-        if (res.ok && res.prestador) {
-          serverVersionRef.current = res.version;
-          setState((prev) => ({
-            ...prev,
-            prestadores: applyPrestadorUpdate(prev.prestadores, cleanCnes, updates),
-          }));
-          setCnesFichaCode(null);
-          setCnesNewMode(false);
-          notify(
-            `Cadastro sincronizado com a Central CIMES (WhatsApp ${
-              formatWhatsAppBR(waCheck.digits) || 'não informado'
-            }).`,
-            'success'
-          );
-        } else {
-          notify(res.error || 'Falha ao salvar cadastro na Central CIMES.', 'error');
-        }
       });
-      return;
+      if (res.ok && res.prestador) {
+        serverVersionRef.current = res.version;
+        setState((prev) => ({
+          ...prev,
+          prestadores: applyPrestadorUpdate(prev.prestadores, cleanCnes, updates),
+        }));
+        setCnesFichaCode(null);
+        setCnesNewMode(false);
+        notify(
+          `Cadastro sincronizado com a Central CIMES (WhatsApp ${
+            formatWhatsAppBR(waCheck.digits) || 'não informado'
+          }).`,
+          'success'
+        );
+        return;
+      }
+      if (!res.backendUnavailable) {
+        notify(res.error || 'Falha ao salvar cadastro na Central CIMES.', 'error');
+        return;
+      }
+      staticHostDetectedRef.current = true;
     }
     commitState(
       (prev) => ({
@@ -2350,22 +2460,25 @@ export function App() {
     []
   );
 
-  const handleClinicConfirmSingle = (id: string) => {
+  const handleClinicConfirmSingle = async (id: string) => {
     const j = state.jornadas.find((x) => x.id === id);
     if (!j) return;
     const normCnes = normalizeCnes7(lockedClinicCnes || j.cnes);
-    if (lockedExternalMode === 'clinica' && normCnes) {
-      void submitClinicPortalResponse(normCnes, { action: 'CONFIRM_SINGLE', journeyId: id }).then(
-        (res) => {
-          if (res.ok) {
-            applyExternalClinicPayload(normCnes, res);
-            notify(`Agenda de ${j.paciente} confirmada e sincronizada com a Central CIMES.`, 'success');
-          } else {
-            notify(res.error || 'Erro ao enviar confirmação à Central CIMES.', 'error');
-          }
-        }
-      );
-      return;
+    if (lockedExternalMode === 'clinica' && normCnes && !staticHostDetectedRef.current) {
+      const res = await submitClinicPortalResponse(normCnes, {
+        action: 'CONFIRM_SINGLE',
+        journeyId: id,
+      });
+      if (res.ok) {
+        applyExternalClinicPayload(normCnes, res);
+        notify(`Agenda de ${j.paciente} confirmada e sincronizada com a Central CIMES.`, 'success');
+        return;
+      }
+      if (!res.backendUnavailable) {
+        notify(res.error || 'Erro ao enviar confirmação à Central CIMES.', 'error');
+        return;
+      }
+      staticHostDetectedRef.current = true;
     }
     const ts = new Date().toLocaleString('pt-BR');
     const nowIso = new Date().toISOString();
@@ -2406,24 +2519,26 @@ export function App() {
     notify(`Agenda de ${j.paciente} confirmada pela clínica.`, 'success');
   };
 
-  const handleClinicConfirmAllBatch = (cnes: string) => {
+  const handleClinicConfirmAllBatch = async (cnes: string) => {
     const normCnes = normalizeCnes7(cnes);
-    if (lockedExternalMode === 'clinica' && normCnes) {
-      void submitClinicPortalResponse(normCnes, { action: 'CONFIRM_BATCH' }).then((res) => {
-        if (res.ok) {
-          applyExternalClinicPayload(normCnes, res);
-          const n = res.affectedCount || 0;
-          notify(
-            n > 0
-              ? `${n} agendamento(s) confirmados em massa e sincronizados com a Central CIMES.`
-              : 'Todos os agendamentos desta clínica já estão confirmados.',
-            n > 0 ? 'success' : 'info'
-          );
-        } else {
-          notify(res.error || 'Erro ao confirmar agendamentos em massa na Central CIMES.', 'error');
-        }
-      });
-      return;
+    if (lockedExternalMode === 'clinica' && normCnes && !staticHostDetectedRef.current) {
+      const res = await submitClinicPortalResponse(normCnes, { action: 'CONFIRM_BATCH' });
+      if (res.ok) {
+        applyExternalClinicPayload(normCnes, res);
+        const n = res.affectedCount || 0;
+        notify(
+          n > 0
+            ? `${n} agendamento(s) confirmados em massa e sincronizados com a Central CIMES.`
+            : 'Todos os agendamentos desta clínica já estão confirmados.',
+          n > 0 ? 'success' : 'info'
+        );
+        return;
+      }
+      if (!res.backendUnavailable) {
+        notify(res.error || 'Erro ao confirmar agendamentos em massa na Central CIMES.', 'error');
+        return;
+      }
+      staticHostDetectedRef.current = true;
     }
     const ts = new Date().toLocaleString('pt-BR');
     const nowIso = new Date().toISOString();
@@ -2472,7 +2587,7 @@ export function App() {
     );
   };
 
-  const handleClinicSubmitSingleReschedule = (
+  const handleClinicSubmitSingleReschedule = async (
     id: string,
     novaData: string,
     novaHora: string,
@@ -2484,23 +2599,25 @@ export function App() {
     }
     const targetJ = state.jornadas.find((x) => x.id === id);
     const normCnes = normalizeCnes7(lockedClinicCnes || targetJ?.cnes);
-    if (lockedExternalMode === 'clinica' && normCnes) {
-      void submitClinicPortalResponse(normCnes, {
+    if (lockedExternalMode === 'clinica' && normCnes && !staticHostDetectedRef.current) {
+      const res = await submitClinicPortalResponse(normCnes, {
         action: 'PROPOSE_SINGLE',
         journeyId: id,
         novaData,
         novaHora,
         motivo,
-      }).then((res) => {
-        if (res.ok) {
-          applyExternalClinicPayload(normCnes, res);
-          setClinicRescheduleState({ mode: null });
-          notify('Proposta de nova data/horário enviada em tempo real à Central CIMES.', 'success');
-        } else {
-          notify(res.error || 'Erro ao enviar proposta à Central CIMES.', 'error');
-        }
       });
-      return;
+      if (res.ok) {
+        applyExternalClinicPayload(normCnes, res);
+        setClinicRescheduleState({ mode: null });
+        notify('Proposta de nova data/horário enviada em tempo real à Central CIMES.', 'success');
+        return;
+      }
+      if (!res.backendUnavailable) {
+        notify(res.error || 'Erro ao enviar proposta à Central CIMES.', 'error');
+        return;
+      }
+      staticHostDetectedRef.current = true;
     }
     const ts = new Date().toLocaleString('pt-BR');
     const nowIso = new Date().toISOString();
@@ -2549,7 +2666,7 @@ export function App() {
     notify('Proposta de nova data/horário enviada à Central de Regulação CIMES.', 'success');
   };
 
-  const handleClinicSubmitBatchReschedule = (
+  const handleClinicSubmitBatchReschedule = async (
     cnes: string,
     oldDate: string,
     newDate: string,
@@ -2561,26 +2678,28 @@ export function App() {
       return;
     }
     const normCnes = normalizeCnes7(cnes);
-    if (lockedExternalMode === 'clinica' && normCnes) {
-      void submitClinicPortalResponse(normCnes, {
+    if (lockedExternalMode === 'clinica' && normCnes && !staticHostDetectedRef.current) {
+      const res = await submitClinicPortalResponse(normCnes, {
         action: 'PROPOSE_BATCH',
         oldDate,
         novaData: newDate,
         novaHora: newHora,
         motivo,
-      }).then((res) => {
-        if (res.ok) {
-          applyExternalClinicPayload(normCnes, res);
-          setClinicRescheduleState({ mode: null });
-          notify(
-            `Proposta de reagendamento em lote enviada à Central CIMES para ${res.affectedCount || 0} paciente(s).`,
-            'success'
-          );
-        } else {
-          notify(res.error || 'Erro ao enviar proposta em lote à Central CIMES.', 'error');
-        }
       });
-      return;
+      if (res.ok) {
+        applyExternalClinicPayload(normCnes, res);
+        setClinicRescheduleState({ mode: null });
+        notify(
+          `Proposta de reagendamento em lote enviada à Central CIMES para ${res.affectedCount || 0} paciente(s).`,
+          'success'
+        );
+        return;
+      }
+      if (!res.backendUnavailable) {
+        notify(res.error || 'Erro ao enviar proposta em lote à Central CIMES.', 'error');
+        return;
+      }
+      staticHostDetectedRef.current = true;
     }
     const ts = new Date().toLocaleString('pt-BR');
     const nowIso = new Date().toISOString();
@@ -2756,26 +2875,29 @@ export function App() {
     }
   };
 
-  const handleClinicAcceptCimesCounterProposal = (id: string) => {
+  const handleClinicAcceptCimesCounterProposal = async (id: string) => {
     const j = state.jornadas.find((x) => x.id === id);
     if (!j || !j.propostaPendente) return;
     const prop = j.propostaPendente;
     const normCnes = normalizeCnes7(lockedClinicCnes || j.cnes);
-    if (lockedExternalMode === 'clinica' && normCnes) {
-      void submitClinicPortalResponse(normCnes, { action: 'ACCEPT_COUNTER', journeyId: id }).then(
-        (res) => {
-          if (res.ok) {
-            applyExternalClinicPayload(normCnes, res);
-            notify(
-              `Contraproposta CIMES aceita e sincronizada! Agenda confirmada para ${prop.novaData} às ${prop.novaHora}.`,
-              'success'
-            );
-          } else {
-            notify(res.error || 'Erro ao confirmar contraproposta na Central CIMES.', 'error');
-          }
-        }
-      );
-      return;
+    if (lockedExternalMode === 'clinica' && normCnes && !staticHostDetectedRef.current) {
+      const res = await submitClinicPortalResponse(normCnes, {
+        action: 'ACCEPT_COUNTER',
+        journeyId: id,
+      });
+      if (res.ok) {
+        applyExternalClinicPayload(normCnes, res);
+        notify(
+          `Contraproposta CIMES aceita e sincronizada! Agenda confirmada para ${prop.novaData} às ${prop.novaHora}.`,
+          'success'
+        );
+        return;
+      }
+      if (!res.backendUnavailable) {
+        notify(res.error || 'Erro ao confirmar contraproposta na Central CIMES.', 'error');
+        return;
+      }
+      staticHostDetectedRef.current = true;
     }
     const ts = new Date().toLocaleString('pt-BR');
     const nowIso = new Date().toISOString();
@@ -2830,26 +2952,28 @@ export function App() {
     );
   };
 
-  const handleSendClinicMessage = (id: string, message: string) => {
+  const handleSendClinicMessage = async (id: string, message: string) => {
     const clean = message.trim();
     if (!clean) return;
     const j = state.jornadas.find((x) => x.id === id);
     if (!j) return;
     const normCnes = normalizeCnes7(lockedClinicCnes || j.cnes);
-    if (lockedExternalMode === 'clinica' && normCnes) {
-      void submitClinicPortalResponse(normCnes, {
+    if (lockedExternalMode === 'clinica' && normCnes && !staticHostDetectedRef.current) {
+      const res = await submitClinicPortalResponse(normCnes, {
         action: 'SEND_MESSAGE',
         journeyId: id,
         message: clean,
-      }).then((res) => {
-        if (res.ok) {
-          applyExternalClinicPayload(normCnes, res);
-          notify('Mensagem enviada em tempo real à Central de Regulação CIMES.', 'success');
-        } else {
-          notify(res.error || 'Erro ao enviar mensagem à Central CIMES.', 'error');
-        }
       });
-      return;
+      if (res.ok) {
+        applyExternalClinicPayload(normCnes, res);
+        notify('Mensagem enviada em tempo real à Central de Regulação CIMES.', 'success');
+        return;
+      }
+      if (!res.backendUnavailable) {
+        notify(res.error || 'Erro ao enviar mensagem à Central CIMES.', 'error');
+        return;
+      }
+      staticHostDetectedRef.current = true;
     }
     const ts = new Date().toLocaleString('pt-BR');
     const nowIso = new Date().toISOString();
@@ -2901,7 +3025,7 @@ export function App() {
   const handleUploadLaudo = async (file: File, id: string) => {
     const journey = state.jornadas.find((x) => x.id === id);
     const cnes = normalizeCnes7(lockedClinicCnes || journey?.cnes) || '0000000';
-    if (lockedExternalMode === 'clinica') {
+    if (lockedExternalMode === 'clinica' && !staticHostDetectedRef.current) {
       const standardizedName = buildStandardizedDriveFileName({
         category: 'LAUDOS',
         targetId: id,
@@ -2917,10 +3041,13 @@ export function App() {
       if (res.ok) {
         applyExternalClinicPayload(cnes, res);
         notify(`Laudo ${standardizedName} protocolado e enviado à Central CIMES!`, 'success');
-      } else {
-        notify(res.error || 'Erro ao protocolar laudo na Central CIMES.', 'error');
+        return;
       }
-      return;
+      if (!res.backendUnavailable) {
+        notify(res.error || 'Erro ao protocolar laudo na Central CIMES.', 'error');
+        return;
+      }
+      staticHostDetectedRef.current = true;
     }
     executeAuditedDocumentUpload({
       file,
@@ -2958,7 +3085,7 @@ export function App() {
   };
 
   const handlePatientConfirmPresence = async (id: string) => {
-    if (lockedExternalMode === 'paciente') {
+    if (lockedExternalMode === 'paciente' && !staticHostDetectedRef.current) {
       setPatientPortalSubmitting(true);
       const res = await submitPatientPortalResponse(id, { action: 'CONFIRM' });
       setPatientPortalSubmitting(false);
@@ -2967,12 +3094,17 @@ export function App() {
         setPatientPortalView(res.portalView);
         setPatientPortalError(null);
         notify('Presença confirmada e registrada na Central CIMES!', 'success');
-      } else {
-        notify(res.error || 'Não foi possível confirmar sua presença agora. Tente novamente.', 'error');
+        return;
       }
-      return;
+      if (!res.backendUnavailable) {
+        notify(res.error || 'Não foi possível confirmar sua presença agora. Tente novamente.', 'error');
+        return;
+      }
+      staticHostDetectedRef.current = true;
     }
     const nowIso = new Date().toISOString();
+    setPatientPortalView(null);
+    setPatientPortalError(null);
     commitState(
       (prev) => ({
         ...prev,
@@ -3001,7 +3133,7 @@ export function App() {
     novoPeriodo: string,
     motivo: string
   ) => {
-    if (lockedExternalMode === 'paciente') {
+    if (lockedExternalMode === 'paciente' && !staticHostDetectedRef.current) {
       setPatientPortalSubmitting(true);
       const res = await submitPatientPortalResponse(id, {
         action: 'RESCHEDULE',
@@ -3015,13 +3147,18 @@ export function App() {
         setPatientPortalView(res.portalView);
         setPatientPortalError(null);
         notify('Pedido de nova data enviado em tempo real à equipe do CIMES!', 'success');
-      } else {
-        notify(res.error || 'Não foi possível enviar o pedido agora. Tente novamente.', 'error');
+        return;
       }
-      return;
+      if (!res.backendUnavailable) {
+        notify(res.error || 'Não foi possível enviar o pedido agora. Tente novamente.', 'error');
+        return;
+      }
+      staticHostDetectedRef.current = true;
     }
     const nowIso = new Date().toISOString();
     const proposta = `Paciente solicitou ${novaData} · ${novoPeriodo} (${motivo})`;
+    setPatientPortalView(null);
+    setPatientPortalError(null);
     commitState(
       (prev) => ({
         ...prev,
