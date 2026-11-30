@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Clock,
   Download,
   FileCheck2,
   Layers,
@@ -10,7 +11,13 @@ import {
   Upload,
 } from 'lucide-react';
 import { CimesState, JornadaOCI } from '../../types/cimes';
-import { formatBRL, getJourneyBrutoValue } from '../../utils/cimesUtils';
+import {
+  computeFnsAccountabilityRadar,
+  FnsRadarItem,
+  formatBRL,
+  getJourneyBrutoValue,
+} from '../../utils/cimesUtils';
+import { FnsPaymentRadar } from './FnsPaymentRadar';
 
 interface TabCaixaFNSProps {
   state: CimesState;
@@ -54,6 +61,23 @@ export const TabCaixaFNS: React.FC<TabCaixaFNSProps> = ({
   const [farolFilter, setFarolFilter] = useState('TODOS');
   const [cnesFilter, setCnesFilter] = useState('TODOS');
   const [compFilter, setCompFilter] = useState('');
+  const [prazoRegulamentarDias, setPrazoRegulamentarDias] = useState(15);
+
+  const fnsRadar = useMemo(
+    () =>
+      computeFnsAccountabilityRadar(state, {
+        taxaAdmPct: taxaAdm,
+        prazoRegulamentarDias,
+        alertaAmareloDias: 5,
+      }),
+    [state, taxaAdm, prazoRegulamentarDias]
+  );
+
+  const radarByJourneyId = useMemo(() => {
+    const map = new Map<string, FnsRadarItem>();
+    fnsRadar.items.forEach((item) => map.set(item.journeyId, item));
+    return map;
+  }, [fnsRadar.items]);
 
   const usedCnesList = useMemo(() => {
     const ids = [...new Set(state.jornadas.map((j) => j.cnes))];
@@ -114,7 +138,14 @@ export const TabCaixaFNS: React.FC<TabCaixaFNSProps> = ({
     const q = search.trim().toLowerCase();
     const comp = compFilter.replace(/\D/g, '');
     return enriched.filter((item) => {
-      if (farolFilter !== 'TODOS' && item.statusFarol !== farolFilter) return false;
+      if (farolFilter === 'RADAR_AMARELO_TCU') {
+        const r = radarByJourneyId.get(item.j.id);
+        if (!r || (r.radarStatus !== 'ALERTA_AMARELO' && r.radarStatus !== 'VENCIDO_TCU')) {
+          return false;
+        }
+      } else if (farolFilter !== 'TODOS' && item.statusFarol !== farolFilter) {
+        return false;
+      }
       if (cnesFilter !== 'TODOS' && item.j.cnes !== cnesFilter) return false;
       if (comp && (item.j.apacCompetencia || '') !== comp) return false;
       if (
@@ -127,7 +158,7 @@ export const TabCaixaFNS: React.FC<TabCaixaFNSProps> = ({
       }
       return true;
     });
-  }, [enriched, farolFilter, cnesFilter, compFilter, search]);
+  }, [enriched, farolFilter, cnesFilter, compFilter, search, radarByJourneyId]);
 
   const farolLabel = (st: FarolStatus) => {
     switch (st) {
@@ -234,6 +265,17 @@ export const TabCaixaFNS: React.FC<TabCaixaFNSProps> = ({
         </div>
       </div>
 
+      {/* Radar de Pagamento FNS — Prazos Regulamentares TCU (< 5 dias em Amarelo) */}
+      <FnsPaymentRadar
+        radar={fnsRadar}
+        prazoRegulamentarDias={prazoRegulamentarDias}
+        onChangePrazoRegulamentarDias={setPrazoRegulamentarDias}
+        onQuickReconcileOB={onQuickReconcileOB}
+        onOpenRaioX={onOpenRaioX}
+        onNotifyWhatsAppFinance={onNotifyWhatsAppFinance}
+        onGenerateTCUPDF={() => onGenerateTCUPDF(compFilter)}
+      />
+
       {/* Filters & Bulk Upload */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center gap-2.5 text-xs">
         <div className="relative flex-1 min-w-[200px]">
@@ -252,6 +294,9 @@ export const TabCaixaFNS: React.FC<TabCaixaFNSProps> = ({
           className="px-3 py-2 border border-slate-200 rounded-lg font-medium text-slate-700 bg-white"
         >
           <option value="TODOS">Todos os Faróis</option>
+          <option value="RADAR_AMARELO_TCU">
+            Radar Amarelo TCU (&lt; 5 dias prestação de contas)
+          </option>
           <option value="FAROL_70">Farol Amarelo (Falta 70%)</option>
           <option value="FAROL_30">Farol Azul (Falta 30%)</option>
           <option value="FAROL_100">Farol Verde (100% Quitado)</option>
@@ -342,13 +387,36 @@ export const TabCaixaFNS: React.FC<TabCaixaFNSProps> = ({
               filteredRows.map(({ j, liq, p70, p30, statusFarol }) => {
                 const prest = state.prestadores.find((p) => p.cnes === j.cnes);
                 const somaPaga = (j.pago70 ? p70 : 0) + (j.pago30 ? p30 : 0);
+                const radarItem = radarByJourneyId.get(j.id);
+                const isYellowRadar = radarItem?.radarStatus === 'ALERTA_AMARELO';
+                const isOverdueRadar = radarItem?.radarStatus === 'VENCIDO_TCU';
                 return (
-                  <tr key={j.id} className="hover:bg-slate-50/80">
+                  <tr
+                    key={j.id}
+                    className={
+                      isYellowRadar
+                        ? 'bg-amber-50/80 hover:bg-amber-100/70 transition-colors'
+                        : isOverdueRadar
+                        ? 'bg-rose-50/60 hover:bg-rose-50 transition-colors'
+                        : 'hover:bg-slate-50/80 transition-colors'
+                    }
+                  >
                     <td className="py-3 px-4 align-top">
                       <div>{farolLabel(statusFarol)}</div>
                       <div className="text-[11px] font-mono text-slate-500 mt-1 tabular-nums">
                         APAC: {j.apacNumero || 'Pendente'}
                       </div>
+                      {isYellowRadar && radarItem && (
+                        <div className="text-[11px] font-bold text-amber-900 mt-1 inline-flex items-center gap-1 tabular-nums">
+                          <Clock className="w-3 h-3 text-amber-700 shrink-0" />
+                          Radar TCU: {radarItem.diasRestantesTcu}d p/ prestação
+                        </div>
+                      )}
+                      {isOverdueRadar && radarItem && (
+                        <div className="text-[11px] font-bold text-rose-700 mt-1 tabular-nums">
+                          Radar TCU: vencido há {Math.abs(radarItem.diasRestantesTcu)}d
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-4 align-top">
                       <div className="font-semibold text-slate-900">{j.paciente}</div>

@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Database,
   Download,
+  FileCheck2,
   FileKey2,
   FlaskConical,
   FolderOpen,
@@ -18,6 +19,7 @@ import {
   FullAppAuditReport,
   runFullAppAuditSuite,
 } from '../../utils/appAuditSuite';
+import { exportLgpdComplianceReportPDF } from '../../utils/cimesUtils';
 import { DRIVE_FOLDER_TAXONOMY } from '../../services/googleWorkspaceService';
 
 interface TabGovernancaProps {
@@ -26,6 +28,7 @@ interface TabGovernancaProps {
   workspaceMeta?: WorkspaceMetadata;
   onOpenCloudModal?: () => void;
   onExportDbStrategy?: () => void;
+  onExportLgpdComplianceReport?: () => void;
   onAuditCompleted?: (report: FullAppAuditReport) => void;
 }
 
@@ -35,6 +38,7 @@ export const TabGovernanca: React.FC<TabGovernancaProps> = ({
   workspaceMeta,
   onOpenCloudModal,
   onExportDbStrategy,
+  onExportLgpdComplianceReport,
   onAuditCompleted,
 }) => {
   const [subTab, setSubTab] = useState<'db_lgpd' | 'politica_qa' | 'auditoria'>('politica_qa');
@@ -81,7 +85,7 @@ export const TabGovernanca: React.FC<TabGovernancaProps> = ({
             <button
               type="button"
               onClick={onExportDbStrategy}
-              className="px-3.5 py-2 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-900 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="px-3.5 py-2 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-900 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5 text-sky-700" />
               Plano DB & LGPD (PDF)
@@ -89,9 +93,23 @@ export const TabGovernanca: React.FC<TabGovernancaProps> = ({
           )}
           <button
             type="button"
+            onClick={() => {
+              if (onExportLgpdComplianceReport) {
+                onExportLgpdComplianceReport();
+              } else {
+                exportLgpdComplianceReportPDF(state, workspaceMeta);
+              }
+            }}
+            className="px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileCheck2 className="w-3.5 h-3.5 text-emerald-700" />
+            Exportar Relatório de Conformidade LGPD
+          </button>
+          <button
+            type="button"
             disabled={runningAudit}
             onClick={handleRunFullAudit}
-            className="px-4 py-2 rounded-lg bg-navy-900 hover:bg-navy-800 text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-60"
+            className="px-4 py-2 rounded-lg bg-navy-900 hover:bg-navy-800 text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
           >
             <FlaskConical className="w-3.5 h-3.5 text-amber-400" />
             {runningAudit ? 'Executando Auditoria 100%...' : 'Executar Auditoria & Testes 100%'}

@@ -50,6 +50,7 @@ import {
 } from './services/portalSyncService';
 import { createInitialState, DEFAULT_REMINDER_CONFIG, STORAGE_KEY } from './data/initialState';
 import {
+  analyzePatientAbsenceAndClinicSlots,
   applyPrestadorUpdate,
   buildWhatsAppCimesReplyMessage,
   buildWhatsAppClinicMessage,
@@ -59,6 +60,7 @@ import {
   evaluateAllReminders,
   exportControleJuridicoCSV,
   exportDatabaseLgpdArchitecturePDF,
+  exportLgpdComplianceReportPDF,
   exportLeanPerformanceAnalysisPDF,
   exportMagneticAPACFile,
   exportRelatorioGerencial7030CSV,
@@ -1309,6 +1311,49 @@ export function App() {
     setFull360Id(found.id);
   };
 
+  const handleApplyAiPatientReschedule = (
+    journeyId: string,
+    novaData: string,
+    novaHora: string,
+    motivo: string
+  ) => {
+    const agora = new Date().toLocaleString('pt-BR');
+    commitState(
+      (prev) => {
+        const updatedJornadas = prev.jornadas.map((item) =>
+          item.id === journeyId
+            ? {
+                ...item,
+                dataAgendada: novaData,
+                horaAgendada: novaHora,
+                statusConfirmacao: 'PENDENTE' as const,
+                propostaReagendamento: undefined,
+                historicoReagendamentos: [
+                  {
+                    ts: agora,
+                    detalhe: `Reagendamento Inteligente via IA: ${novaData} às ${novaHora} (${motivo.slice(0, 140)})`,
+                  },
+                  ...(item.historicoReagendamentos || []),
+                ],
+              }
+            : item
+        );
+        return {
+          ...prev,
+          jornadas: recalculateSLAForJourneys(updatedJornadas),
+        };
+      },
+      {
+        evento: 'REAGENDAMENTO_INTELIGENTE_IA',
+        detalhe: `Protocolo ${journeyId} reagendado via Lembrete Inteligente IA para ${novaData} às ${novaHora}`,
+      }
+    );
+    notify(
+      `Reagendamento sugerido pela IA aplicado ao protocolo ${journeyId}: ${novaData} às ${novaHora}.`,
+      'success'
+    );
+  };
+
   const handleWhatsAppPatient = (
     id: string,
     stageCode?: ReminderAlertCode,
@@ -1322,9 +1367,11 @@ export function App() {
       notify(`Paciente ${j.paciente} sem WhatsApp válido. Edite na Ficha 360°.`, 'error');
       return;
     }
-    const prest = state.prestadores.find((p) => p.cnes === j.cnes);
+    const prest = state.prestadores.find((p) => normalizeCnes7(p.cnes) === normalizeCnes7(j.cnes));
     const { message, magicLink } = buildWhatsAppPatientMessage(j, prest, stageCode);
     const agora = new Date().toLocaleString('pt-BR');
+    const absenceAnalysis = analyzePatientAbsenceAndClinicSlots(j, state);
+    const firstNameOnly = (j.paciente || 'Paciente').trim().split(/\s+/)[0] || 'Paciente';
 
     commitState(
       (prev) => ({
@@ -1365,6 +1412,22 @@ export function App() {
         setActivePatientProtocol(j.id);
         setPersona('paciente');
       },
+      patientSmartReminderContext: {
+        journeyId: j.id,
+        protocolId: j.id,
+        firstName: firstNameOnly,
+        municipio: j.municipio,
+        clinicName: prest?.nome || `Clínica Credenciada CNES ${normalizeCnes7(j.cnes)}`,
+        clinicAddress: prest?.endereco || `${prest?.municipio || j.municipio}/MG`,
+        clinicHours: absenceAnalysis.clinicWindowLabel,
+        slotsLivres: prest?.slotsLivres ?? 0,
+        currentDate: j.dataAgendada,
+        currentTime: j.horaAgendada,
+        daysRemainingSla: j.diasRestantes,
+        magicLink,
+        analysis: absenceAnalysis,
+      },
+      onApplyAiReschedule: handleApplyAiPatientReschedule,
     });
   };
 
@@ -3846,6 +3909,7 @@ export function App() {
               <TabAPAC
                 state={state}
                 competencia={siaCompetencia}
+                taxaAdm={taxaAdm}
                 onChangeCompetencia={setSiaCompetencia}
                 onExportSiaTxt={handleExportSiaTxt}
                 onIssueSingle={handleIssueSingleAPAC}
@@ -3853,6 +3917,8 @@ export function App() {
                 onAdvanceAllToSia={handleAdvanceAllToSIA}
                 onAdvanceStage={handleAdvanceAPACStage}
                 onSendFaturamentoEmail={handleSendFaturamentoEmail}
+                onWhatsAppClinic={handleWhatsAppClinic}
+                onOpenRaioX={(id) => setRaioXId(id)}
                 onUpdateGlosaWorkflow={handleUpdateGlosaWorkflow}
               />
             )}
@@ -3889,6 +3955,17 @@ export function App() {
                     detalhe: `Plano técnico ${res.fileName} exportado com arquitetura RBAC/RLS e conformidade LGPD`,
                   });
                   notify(`Plano de Banco de Dados & LGPD (${res.fileName}) baixado.`, 'success');
+                }}
+                onExportLgpdComplianceReport={() => {
+                  const res = exportLgpdComplianceReportPDF(state, workspaceMeta);
+                  commitState((prev) => prev, {
+                    evento: 'EXPORTACAO_RELATORIO_CONFORMIDADE_LGPD',
+                    detalhe: `Relatório ROPA/LGPD ${res.fileName} gerado (${res.uniqueSubjectsCount} titular(es), ${res.zeroCidViolations} violação(ões) Zero CID, Selo ${res.hash64.slice(0, 14)})`,
+                  });
+                  notify(
+                    `Relatório de Conformidade LGPD (${res.fileName}) gerado e baixado com selo SHA-256.`,
+                    'success'
+                  );
                 }}
                 onAuditCompleted={(report) => {
                   commitState((prev) => prev, {

@@ -2,12 +2,17 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { CimesState, JornadaOCI, ReminderAlertCode } from '../types/cimes';
 import {
+  analyzePatientAbsenceAndClinicSlots,
   applyPrestadorUpdate,
+  buildLgpdComplianceReportData,
+  buildSmartCriticalGroups,
   buildWhatsAppCimesReplyMessage,
   buildWhatsAppClinicMessage,
   buildWhatsAppPatientMessage,
   buildWhatsAppPatientReplyToCimes,
   calculateClinicalPriorityScore,
+  computeFnsAccountabilityRadar,
+  computeLaudoDeliveryDispersion,
   computeLeanFlowMetrics,
   computeLeanPerformanceByProvider,
   computeSyncAuditHash64,
@@ -16,7 +21,9 @@ import {
   evaluateAllReminders,
   evaluateJourneyReminders,
   exportDatabaseLgpdArchitecturePDF,
+  exportLgpdComplianceReportPDF,
   exportLeanPerformanceAnalysisPDF,
+  formatBRL,
   formatWhatsAppBR,
   generateOfficialAPACSerie7,
   generateOfficialTCUAuditPDF,
@@ -31,6 +38,7 @@ import {
   parseLegacyProposalText,
   recalculateSLAForJourneys,
   resolveClinicPortalOptions,
+  simulateSiaClosingFinancialImpact,
   validateWhatsAppNumber,
 } from './cimesUtils';
 import {
@@ -255,6 +263,72 @@ export async function runFullAppAuditSuite(
         perf.rows.every((r) => !Number.isNaN(r.desvioDias)),
       detail: `${perf.totalCombinacoes} combinações avaliadas · ${perf.totalExcederamMedia} acima da média histórica`,
     });
+
+    const disp = computeLaudoDeliveryDispersion(state, { mode: 'ALL' });
+    const dispValid =
+      disp.totalPoints > 0 &&
+      disp.byClinic.length > 0 &&
+      !Number.isNaN(disp.globalMeanDays) &&
+      !Number.isNaN(disp.globalStdDevDays) &&
+      disp.globalStdDevDays >= 0 &&
+      disp.byClinic.every(
+        (c) =>
+          c.sampleSize >= 1 &&
+          c.stdDevDays >= 0 &&
+          c.upperSigmaDays >= c.meanDays &&
+          (c.zone === 'NOMINAL' ||
+            c.zone === 'APROXIMACAO_VERMELHA' ||
+            c.zone === 'ZONA_VERMELHA')
+      );
+
+    s2Tests.push({
+      id: 'S2-05',
+      suiteId: 'lean_sla',
+      label: 'Dispersão de Tempo de Entrega de Laudo (Média μ, Desvio σ & Zona Vermelha)',
+      passed: dispValid,
+      detail: `${disp.totalPoints} amostra(s) em ${disp.byClinic.length} clínica(s) · μ=${disp.globalMeanDays}d ± σ=${disp.globalStdDevDays}d · ${disp.clinicsInOrNearRedZoneCount} clínica(s) na/próxima à zona vermelha (≥${disp.redZoneDays}d)`,
+    });
+
+    // S2-06: Agrupamento Inteligente de Jornadas Críticas (por Prestador e por Paciente)
+    const groupedByProvider = buildSmartCriticalGroups(state.jornadas, state, 'PRESTADOR');
+    const sampleCrit = groupedByProvider.criticalClusters[0]?.journeys[0] || state.jornadas[0];
+    const syntheticDupState: CimesState = sampleCrit
+      ? {
+          ...state,
+          jornadas: [
+            ...state.jornadas,
+            {
+              ...sampleCrit,
+              id: `${sampleCrit.id}-DUP-TEST`,
+              laudoEntregue: false,
+              diasRestantes: 1,
+              horasRestantes: 18,
+            },
+          ],
+        }
+      : state;
+    const groupedByPatient = buildSmartCriticalGroups(
+      syntheticDupState.jornadas,
+      syntheticDupState,
+      'PACIENTE'
+    );
+    const mergedPatientCluster = groupedByPatient.criticalClusters.find(
+      (c) => c.criticalCount >= 2 && c.journeys.some((j) => j.id === `${sampleCrit?.id}-DUP-TEST`)
+    );
+    const smartGroupOk =
+      groupedByProvider.criticalClusters.length > 0 &&
+      groupedByProvider.groupedCriticalCount + groupedByProvider.regularItems.length ===
+        state.jornadas.length &&
+      Boolean(mergedPatientCluster) &&
+      groupedByPatient.collapsedVisualReduction >= 1;
+
+    s2Tests.push({
+      id: 'S2-06',
+      suiteId: 'lean_sla',
+      label: 'Agrupamento Inteligente de Jornadas Críticas (Cards Expansíveis Prestador & Paciente)',
+      passed: smartGroupOk,
+      detail: `Prestador: ${groupedByProvider.groupedCriticalCount} crítica(s) em ${groupedByProvider.criticalClusters.length} card(s) (redução visual: -${groupedByProvider.collapsedVisualReduction}) · Paciente duplicado agrupado com ${mergedPatientCluster?.criticalCount ?? 0} jornadas`,
+    });
   }
   suites.push({
     id: 'lean_sla',
@@ -319,6 +393,59 @@ export async function runFullAppAuditSuite(
       label: 'Workflow de Tratamento & Reapresentação de Glosas SIA',
       passed: glosasValidas,
       detail: `${state.jornadas.filter((j) => j.siaGlosada).length} glosa(s) registrada(s) com rastreabilidade`,
+    });
+
+    const simZero = simulateSiaClosingFinancialImpact(state, {
+      closingDateIso: '2026-12-05',
+      taxaAdmPct: taxaAdm,
+      resolvedIds: [],
+      referenceDateIso: '2026-11-30',
+    });
+    const simFull = simulateSiaClosingFinancialImpact(state, {
+      closingDateIso: '2026-12-05',
+      taxaAdmPct: taxaAdm,
+      resolvedIds: simZero.items.map((x) => x.journeyId),
+      referenceDateIso: '2026-11-30',
+    });
+    const lossPartsMatch =
+      Math.abs(
+        Number(
+          (
+            simZero.projectedDefinitiveLossBruto +
+            simZero.projectedDeferredCashBruto -
+            simZero.projectedTotalLossBruto
+          ).toFixed(2)
+        )
+      ) <= 0.01 &&
+      Math.abs(
+        Number(
+          (
+            simZero.projectedTaxaAdmLoss +
+            simZero.projectedProviderNetLoss -
+            simZero.projectedTotalLossBruto
+          ).toFixed(2)
+        )
+      ) <= 0.01 &&
+      Math.abs(
+        Number(
+          (
+            simZero.projectedSigtapFederalLoss +
+            simZero.projectedComplementoLoss -
+            simZero.projectedTotalLossBruto
+          ).toFixed(2)
+        )
+      ) <= 0.01;
+    const simOk =
+      lossPartsMatch &&
+      simFull.projectedTotalLossBruto === 0 &&
+      Math.abs(Number((simFull.recoveredBruto - simZero.projectedTotalLossBruto).toFixed(2))) <= 0.01;
+
+    s3Tests.push({
+      id: 'S3-05',
+      suiteId: 'apac_sia',
+      label: 'Simulador de Impacto Financeiro SIA (Perda Definitiva 30d/60d vs. Retenção de Caixa)',
+      passed: simOk,
+      detail: `${simZero.totalPendentesLaudoCount} pendência(s) de laudo · Prejuízo 0%: R$ ${simZero.projectedTotalLossBruto.toFixed(2)} (Definitiva: R$ ${simZero.projectedDefinitiveLossBruto.toFixed(2)} · Retenção: R$ ${simZero.projectedDeferredCashBruto.toFixed(2)}) · 100% salvo: R$ ${simFull.recoveredBruto.toFixed(2)}`,
     });
   }
   suites.push({
@@ -387,6 +514,36 @@ export async function runFullAppAuditSuite(
         typeof downloadMinutaContratualPDF === 'function' &&
         typeof exportDatabaseLgpdArchitecturePDF === 'function',
       detail: 'Todos os geradores PDF A4 (jsPDF + autoTable) carregados e válidos',
+    });
+
+    // S4-05: Radar de Pagamento FNS (< 5 dias para prazo regulamentar TCU em destaque amarelo)
+    const radarLive = computeFnsAccountabilityRadar(state, {
+      taxaAdmPct: taxaAdm,
+      prazoRegulamentarDias: 15,
+      alertaAmareloDias: 5,
+      referenceDateIso: '2026-11-30',
+    });
+    const hasYellowUnder5 = radarLive.items.some(
+      (i) => i.radarStatus === 'ALERTA_AMARELO' && i.diasRestantesTcu >= 0 && i.diasRestantesTcu < 5
+    );
+    const hasQuitada = radarLive.items.some((i) => i.radarStatus === 'QUITADA_TCU');
+    const boundaryInvariantOk = radarLive.items.every((i) => {
+      if (i.pendenciasTcu.length === 0) return i.radarStatus === 'QUITADA_TCU';
+      if (i.diasRestantesTcu < 0) return i.radarStatus === 'VENCIDO_TCU';
+      if (i.diasRestantesTcu < 5) return i.radarStatus === 'ALERTA_AMARELO';
+      return i.radarStatus === 'NO_PRAZO';
+    });
+
+    s4Tests.push({
+      id: 'S4-05',
+      suiteId: 'financeiro',
+      label: 'Radar de Pagamento FNS (Destaque Amarelo < 5 dias p/ Prestação de Contas TCU)',
+      passed:
+        radarLive.totalApacsMonitoradas > 0 &&
+        hasYellowUnder5 &&
+        hasQuitada &&
+        boundaryInvariantOk,
+      detail: `${radarLive.totalApacsMonitoradas} APAC(s) monitorada(s) · ${radarLive.amareloCount} em Alerta Amarelo (<5d: ${formatBRL(radarLive.amareloValorLiquido)}) · ${radarLive.quitadaCount} quitada(s) TCU`,
     });
   }
   suites.push({
@@ -522,6 +679,97 @@ export async function runFullAppAuditSuite(
       label: 'Comunicação Bidirecional Clínica ↔ CIMES (Proposta, Aprovação & Retorno LGPD)',
       passed: bidirectionalOk,
       detail: `Parser estruturado (${legacyParsed?.novaData} ${legacyParsed?.novaHora}), trilha normalizada e mensagem Clínica→CIMES com mascaramento LGPD`,
+    });
+
+    // S5-07: Relatório de Conformidade LGPD (ROPA Art. 37, política ativa e zero PII bruto)
+    const lgpdReport = buildLgpdComplianceReportData(state);
+    const serializedReport = JSON.stringify(lgpdReport);
+    const rawCnsLeaked = state.jornadas.some(
+      (j) => j.cns && j.cns.replace(/\D/g, '').length === 15 && serializedReport.includes(j.cns)
+    );
+    const rawCpfLeaked = state.jornadas.some(
+      (j) => j.cpf && j.cpf.trim().length >= 11 && serializedReport.includes(j.cpf)
+    );
+    const lgpdReportOk =
+      typeof exportLgpdComplianceReportPDF === 'function' &&
+      lgpdReport.ropa.length === 5 &&
+      lgpdReport.policyChecks.length >= 6 &&
+      lgpdReport.activePolicy.zeroCidViolations === 0 &&
+      lgpdReport.activePolicy.horarioInicioDisparo === state.reminderConfig.horarioInicioDisparo &&
+      lgpdReport.hash64.length === 64 &&
+      !rawCnsLeaked &&
+      !rawCpfLeaked;
+
+    s5Tests.push({
+      id: 'S5-07',
+      suiteId: 'lgpd_portais',
+      label: 'Relatório de Conformidade LGPD & ROPA (Art. 37 · Política Ativa & Zero PII Bruto)',
+      passed: lgpdReportOk,
+      detail: `${lgpdReport.ropa.length} operações ROPA · ${lgpdReport.inventory.uniqueSubjectsCount} titular(es) · ${lgpdReport.activePolicy.zeroCidMessagesChecked} msgs Zero CID OK · 0 CNS/CPF bruto exposto`,
+    });
+
+    // S5-08: Lembrete Inteligente via IA (análise de padrões de ausência, janela da clínica e validação server-side)
+    const smartSampleJourney = state.jornadas[0];
+    const smartSampleClinic = smartSampleJourney
+      ? state.prestadores.find(
+          (p) => normalizeCnes7(p.cnes) === normalizeCnes7(smartSampleJourney.cnes)
+        )
+      : undefined;
+    const smartAnalysis = smartSampleJourney
+      ? analyzePatientAbsenceAndClinicSlots(smartSampleJourney, state)
+      : null;
+
+    const toMin = (hhmm: string) => {
+      const [h, m] = hhmm.split(':').map(Number);
+      return (h || 0) * 60 + (m || 0);
+    };
+    const clinicStartMin = toMin(smartSampleClinic?.horarioInicio || '07:00');
+    const clinicEndMin = toMin(smartSampleClinic?.horarioFim || '18:00');
+
+    const slotsValid = Boolean(
+      smartAnalysis &&
+        smartAnalysis.candidateSlots.length >= 2 &&
+        smartAnalysis.detectedPatterns.length >= 1 &&
+        ['ALTO', 'MODERADO', 'BAIXO'].includes(smartAnalysis.riskLevel) &&
+        smartAnalysis.candidateSlots.every((slot) => {
+          const [y, m, d] = slot.date.split('-').map(Number);
+          const wd = new Date(Date.UTC(y, (m || 1) - 1, d || 1)).getUTCDay();
+          const slotMin = toMin(slot.time);
+          const notCurrent =
+            slot.date !== smartSampleJourney?.dataAgendada ||
+            slot.time !== smartSampleJourney?.horaAgendada;
+          return (
+            /^\d{4}-\d{2}-\d{2}$/.test(slot.date) &&
+            /^\d{2}:\d{2}$/.test(slot.time) &&
+            wd >= 1 &&
+            wd <= 5 &&
+            slotMin >= clinicStartMin &&
+            slotMin < clinicEndMin &&
+            notCurrent
+          );
+        })
+    );
+
+    let aiRouteValidationOk = false;
+    let aiRouteDetail = '';
+    try {
+      const aiRes = await fetch(`${apiBase}/api/ai/smart-patient-reminder`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ protocolId: '', firstName: '', candidateSlots: [] }),
+      });
+      aiRouteValidationOk = aiRes.status === 400;
+      aiRouteDetail = `endpoint /api/ai/smart-patient-reminder HTTP ${aiRes.status}`;
+    } catch (err) {
+      aiRouteDetail = `erro rota IA: ${(err as Error).message}`;
+    }
+
+    s5Tests.push({
+      id: 'S5-08',
+      suiteId: 'lgpd_portais',
+      label: 'Lembrete Inteligente via IA (Padrões de Ausência, Janela Clínica & Rota Server-Side)',
+      passed: slotsValid && aiRouteValidationOk,
+      detail: `Risco ${smartAnalysis?.riskLevel || '-'} (${smartAnalysis?.riskScore ?? 0}/100) · ${smartAnalysis?.candidateSlots.length ?? 0} horários úteis na janela ${smartAnalysis?.clinicWindowLabel || '-'} · ${aiRouteDetail}`,
     });
   }
   suites.push({

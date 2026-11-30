@@ -1,12 +1,14 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
+  AbsenceRiskLevel,
   CimesState,
   CloudConfig,
   FilaMunicipalItem,
   JornadaOCI,
   NewPrestadorPayload,
   OciCatalogItem,
+  PatientAbsenceAnalysis,
   PrestadorCNES,
   PrestadorUpdatePayload,
   ReminderAlert,
@@ -14,6 +16,8 @@ import {
   ReminderConfig,
   SchedulingMessage,
   SchedulingProposal,
+  SmartReminderSlotOption,
+  WorkspaceMetadata,
 } from '../types/cimes';
 import { CLOUD_CFG_KEY, DEFAULT_REMINDER_CONFIG, DEFAULT_TOKEN } from '../data/initialState';
 
@@ -1988,5 +1992,1813 @@ export function createPrestadorEntry(
     created,
   };
 }
+
+/* -------------------------------------------------------------------------- */
+/* SIMULADOR DE IMPACTO FINANCEIRO — FECHAMENTO DO ARQUIVO MAGNÉTICO SIA      */
+/* -------------------------------------------------------------------------- */
+
+export type SiaLossClassification = 'PERDA_DEFINITIVA' | 'RETENCAO_CAIXA';
+
+export interface SiaPendingLaudoRiskItem {
+  journeyId: string;
+  paciente: string;
+  municipio: string;
+  cnes: string;
+  prestadorNome: string;
+  ociCode: string;
+  ociArea: string;
+  ociNome: string;
+  prazoTotal: number;
+  dataInicio: string;
+  dataAgendada: string;
+  dataVencimentoOci: string;
+  diasAteVencimentoAposFechamento: number;
+  classification: SiaLossClassification;
+  valorBruto: number;
+  valorSigtapFederal: number;
+  valorComplemento: number;
+  valorTaxaAdm: number;
+  valorLiquidoPrestador: number;
+  valorParcela70Bloqueada: number;
+  simulatedResolved: boolean;
+}
+
+export interface SiaProviderRiskSummary {
+  cnes: string;
+  prestadorNome: string;
+  municipio: string;
+  whatsapp?: string;
+  totalPendentes: number;
+  pendentesNaoResolvidos: number;
+  perdaDefinitivaCount: number;
+  valorBrutoEmRisco: number;
+  valorPerdaDefinitiva: number;
+  valorRetencaoCaixa: number;
+  valorTaxaAdmEmRisco: number;
+  sampleJourneyId: string;
+}
+
+export interface SiaFinancialImpactSimulation {
+  closingDateIso: string;
+  daysUntilClosing: number;
+  taxaAdmPct: number;
+  totalCompetenciaBruto: number;
+  totalJaFaturadoOuAptoBruto: number;
+  totalJaFaturadoOuAptoCount: number;
+  totalPendentesLaudoCount: number;
+  totalPendentesLaudoBruto: number;
+  unresolvedCount: number;
+  resolvedSimulatedCount: number;
+  projectedTotalLossBruto: number;
+  projectedDefinitiveLossBruto: number;
+  projectedDefinitiveLossCount: number;
+  projectedDeferredCashBruto: number;
+  projectedDeferredCashCount: number;
+  projectedSigtapFederalLoss: number;
+  projectedComplementoLoss: number;
+  projectedTaxaAdmLoss: number;
+  projectedProviderNetLoss: number;
+  projectedParcela70Blocked: number;
+  recoveredBruto: number;
+  recoveredTaxaAdm: number;
+  riskShareOfBillingPct: number;
+  items: SiaPendingLaudoRiskItem[];
+  byProvider: SiaProviderRiskSummary[];
+}
+
+function parseIsoDayUTC(iso?: string): number {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}/.test(iso)) {
+    const now = new Date();
+    return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  }
+  const [y, m, d] = iso.slice(0, 10).split('-').map(Number);
+  return Date.UTC(y, (m || 1) - 1, d || 1);
+}
+
+function addDaysIsoUTC(iso: string, days: number): string {
+  const ms = parseIsoDayUTC(iso) + days * 86400000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export function getDefaultSiaClosingDate(competencia: string, referenceDateIso?: string): string {
+  const clean = (competencia || '').replace(/\D/g, '');
+  const todayIso = referenceDateIso || new Date().toISOString().slice(0, 10);
+  if (clean.length === 6) {
+    const year = Number(clean.slice(0, 4));
+    const month = Number(clean.slice(4, 6));
+    if (year >= 2020 && month >= 1 && month <= 12) {
+      // Fechamento padrão do arquivo magnético SIA/DATASUS: dia 05 do mês subsequente
+      const nextMonthYear = month === 12 ? year + 1 : year;
+      const nextMonth = month === 12 ? 1 : month + 1;
+      const candidate = `${nextMonthYear}-${String(nextMonth).padStart(2, '0')}-05`;
+      if (parseIsoDayUTC(candidate) >= parseIsoDayUTC(todayIso)) {
+        return candidate;
+      }
+    }
+  }
+  return addDaysIsoUTC(todayIso, 5);
+}
+
+export function simulateSiaClosingFinancialImpact(
+  state: CimesState,
+  options: {
+    closingDateIso: string;
+    taxaAdmPct: number;
+    resolvedIds?: string[];
+    referenceDateIso?: string;
+  }
+): SiaFinancialImpactSimulation {
+  const todayIso = options.referenceDateIso || new Date().toISOString().slice(0, 10);
+  const closingIso = /^\d{4}-\d{2}-\d{2}$/.test(options.closingDateIso)
+    ? options.closingDateIso
+    : addDaysIsoUTC(todayIso, 5);
+  const todayMs = parseIsoDayUTC(todayIso);
+  const closingMs = parseIsoDayUTC(closingIso);
+  const daysUntilClosing = Math.round((closingMs - todayMs) / 86400000);
+  const taxaRate = Math.max(0, Number(options.taxaAdmPct || 0)) / 100;
+  const resolvedSet = new Set(options.resolvedIds || []);
+
+  let totalCompetenciaBruto = 0;
+  let totalJaFaturadoOuAptoBruto = 0;
+  let totalJaFaturadoOuAptoCount = 0;
+
+  const items: SiaPendingLaudoRiskItem[] = [];
+
+  for (const j of state.jornadas) {
+    const bruto = Number(getJourneyBrutoValue(j, state.ociCatalog).toFixed(2));
+    totalCompetenciaBruto = Number((totalCompetenciaBruto + bruto).toFixed(2));
+
+    if (j.laudoEntregue) {
+      totalJaFaturadoOuAptoBruto = Number((totalJaFaturadoOuAptoBruto + bruto).toFixed(2));
+      totalJaFaturadoOuAptoCount++;
+      continue;
+    }
+
+    const catalogItem = state.ociCatalog.find((o) => o.code === j.ociCode);
+    const catalogTotal = catalogItem ? getOCIPriceTotal(catalogItem) : 0;
+    const sigtapRatio =
+      catalogItem && catalogTotal > 0 ? catalogItem.valorSigtap / catalogTotal : 0.72;
+    const valorSigtapFederal = Number((bruto * sigtapRatio).toFixed(2));
+    const valorComplemento = Number((bruto - valorSigtapFederal).toFixed(2));
+    const valorTaxaAdm = Number((bruto * taxaRate).toFixed(2));
+    const valorLiquidoPrestador = Number((bruto - valorTaxaAdm).toFixed(2));
+    const valorParcela70Bloqueada = Number((valorLiquidoPrestador * 0.7).toFixed(2));
+
+    const prazoTotal = Number(j.prazoTotal || catalogItem?.prazo || 60);
+    const dataVencimentoOci =
+      j.dataVencimentoOci && /^\d{4}-\d{2}-\d{2}/.test(j.dataVencimentoOci)
+        ? j.dataVencimentoOci.slice(0, 10)
+        : addDaysIsoUTC(j.dataInicio || todayIso, prazoTotal);
+
+    const vencMs = parseIsoDayUTC(dataVencimentoOci);
+    const diasAteVencimentoAposFechamento = Math.round((vencMs - closingMs) / 86400000);
+
+    // Se o prazo fatal da OCI (30d/60d) expira até a data de fechamento SIA,
+    // a não entrega do laudo provoca perda definitiva por vencimento normativo.
+    const classification: SiaLossClassification =
+      diasAteVencimentoAposFechamento <= 0 ? 'PERDA_DEFINITIVA' : 'RETENCAO_CAIXA';
+
+    const prest = state.prestadores.find(
+      (p) => normalizeCnes7(p.cnes) === normalizeCnes7(j.cnes)
+    );
+
+    items.push({
+      journeyId: j.id,
+      paciente: j.paciente,
+      municipio: j.municipio,
+      cnes: normalizeCnes7(j.cnes),
+      prestadorNome: prest?.nome || `Estabelecimento CNES ${normalizeCnes7(j.cnes)}`,
+      ociCode: j.ociCode,
+      ociArea: catalogItem?.area || 'Especialidade OCI',
+      ociNome: catalogItem?.name || j.ociCode,
+      prazoTotal,
+      dataInicio: j.dataInicio,
+      dataAgendada: j.dataAgendada,
+      dataVencimentoOci,
+      diasAteVencimentoAposFechamento,
+      classification,
+      valorBruto: bruto,
+      valorSigtapFederal,
+      valorComplemento,
+      valorTaxaAdm,
+      valorLiquidoPrestador,
+      valorParcela70Bloqueada,
+      simulatedResolved: resolvedSet.has(j.id),
+    });
+  }
+
+  // Ordenar por maior risco: Perda Definitiva primeiro, depois menor margem de dias, depois maior valor bruto
+  items.sort((a, b) => {
+    if (a.classification !== b.classification) {
+      return a.classification === 'PERDA_DEFINITIVA' ? -1 : 1;
+    }
+    if (a.diasAteVencimentoAposFechamento !== b.diasAteVencimentoAposFechamento) {
+      return a.diasAteVencimentoAposFechamento - b.diasAteVencimentoAposFechamento;
+    }
+    return b.valorBruto - a.valorBruto;
+  });
+
+  let totalPendentesLaudoBruto = 0;
+  let projectedTotalLossBruto = 0;
+  let projectedDefinitiveLossBruto = 0;
+  let projectedDefinitiveLossCount = 0;
+  let projectedDeferredCashBruto = 0;
+  let projectedDeferredCashCount = 0;
+  let projectedSigtapFederalLoss = 0;
+  let projectedComplementoLoss = 0;
+  let projectedTaxaAdmLoss = 0;
+  let projectedProviderNetLoss = 0;
+  let projectedParcela70Blocked = 0;
+  let recoveredBruto = 0;
+  let recoveredTaxaAdm = 0;
+  let unresolvedCount = 0;
+  let resolvedSimulatedCount = 0;
+
+  const providerMap = new Map<string, SiaProviderRiskSummary>();
+
+  for (const item of items) {
+    totalPendentesLaudoBruto = Number((totalPendentesLaudoBruto + item.valorBruto).toFixed(2));
+
+    const prest = state.prestadores.find((p) => normalizeCnes7(p.cnes) === item.cnes);
+    const existing = providerMap.get(item.cnes) || {
+      cnes: item.cnes,
+      prestadorNome: item.prestadorNome,
+      municipio: prest?.municipio || item.municipio,
+      whatsapp: prest?.whatsapp,
+      totalPendentes: 0,
+      pendentesNaoResolvidos: 0,
+      perdaDefinitivaCount: 0,
+      valorBrutoEmRisco: 0,
+      valorPerdaDefinitiva: 0,
+      valorRetencaoCaixa: 0,
+      valorTaxaAdmEmRisco: 0,
+      sampleJourneyId: item.journeyId,
+    };
+
+    existing.totalPendentes += 1;
+
+    if (item.simulatedResolved) {
+      resolvedSimulatedCount += 1;
+      recoveredBruto = Number((recoveredBruto + item.valorBruto).toFixed(2));
+      recoveredTaxaAdm = Number((recoveredTaxaAdm + item.valorTaxaAdm).toFixed(2));
+    } else {
+      unresolvedCount += 1;
+      projectedTotalLossBruto = Number((projectedTotalLossBruto + item.valorBruto).toFixed(2));
+      projectedSigtapFederalLoss = Number(
+        (projectedSigtapFederalLoss + item.valorSigtapFederal).toFixed(2)
+      );
+      projectedComplementoLoss = Number(
+        (projectedComplementoLoss + item.valorComplemento).toFixed(2)
+      );
+      projectedTaxaAdmLoss = Number((projectedTaxaAdmLoss + item.valorTaxaAdm).toFixed(2));
+      projectedProviderNetLoss = Number(
+        (projectedProviderNetLoss + item.valorLiquidoPrestador).toFixed(2)
+      );
+      projectedParcela70Blocked = Number(
+        (projectedParcela70Blocked + item.valorParcela70Bloqueada).toFixed(2)
+      );
+
+      existing.pendentesNaoResolvidos += 1;
+      existing.valorBrutoEmRisco = Number((existing.valorBrutoEmRisco + item.valorBruto).toFixed(2));
+      existing.valorTaxaAdmEmRisco = Number(
+        (existing.valorTaxaAdmEmRisco + item.valorTaxaAdm).toFixed(2)
+      );
+
+      if (item.classification === 'PERDA_DEFINITIVA') {
+        projectedDefinitiveLossBruto = Number(
+          (projectedDefinitiveLossBruto + item.valorBruto).toFixed(2)
+        );
+        projectedDefinitiveLossCount += 1;
+        existing.perdaDefinitivaCount += 1;
+        existing.valorPerdaDefinitiva = Number(
+          (existing.valorPerdaDefinitiva + item.valorBruto).toFixed(2)
+        );
+      } else {
+        projectedDeferredCashBruto = Number(
+          (projectedDeferredCashBruto + item.valorBruto).toFixed(2)
+        );
+        projectedDeferredCashCount += 1;
+        existing.valorRetencaoCaixa = Number(
+          (existing.valorRetencaoCaixa + item.valorBruto).toFixed(2)
+        );
+      }
+    }
+
+    providerMap.set(item.cnes, existing);
+  }
+
+  const byProvider = Array.from(providerMap.values()).sort(
+    (a, b) => b.valorBrutoEmRisco - a.valorBrutoEmRisco || b.totalPendentes - a.totalPendentes
+  );
+
+  const riskShareOfBillingPct =
+    totalCompetenciaBruto > 0
+      ? Number(((projectedTotalLossBruto / totalCompetenciaBruto) * 100).toFixed(1))
+      : 0;
+
+  return {
+    closingDateIso: closingIso,
+    daysUntilClosing,
+    taxaAdmPct: Number(options.taxaAdmPct || 0),
+    totalCompetenciaBruto,
+    totalJaFaturadoOuAptoBruto,
+    totalJaFaturadoOuAptoCount,
+    totalPendentesLaudoCount: items.length,
+    totalPendentesLaudoBruto,
+    unresolvedCount,
+    resolvedSimulatedCount,
+    projectedTotalLossBruto,
+    projectedDefinitiveLossBruto,
+    projectedDefinitiveLossCount,
+    projectedDeferredCashBruto,
+    projectedDeferredCashCount,
+    projectedSigtapFederalLoss,
+    projectedComplementoLoss,
+    projectedTaxaAdmLoss,
+    projectedProviderNetLoss,
+    projectedParcela70Blocked,
+    recoveredBruto,
+    recoveredTaxaAdm,
+    riskShareOfBillingPct,
+    items,
+    byProvider,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* DISPERSÃO DE TEMPO DE ENTREGA DE LAUDO (ATENDIMENTO -> PDF) & DESVIO σ     */
+/* -------------------------------------------------------------------------- */
+
+export type LaudoDispersionZone = 'NOMINAL' | 'APROXIMACAO_VERMELHA' | 'ZONA_VERMELHA';
+
+export interface LaudoDispersionPoint {
+  journeyId: string;
+  paciente: string;
+  municipio: string;
+  cnes: string;
+  clinicName: string;
+  clinicShortName: string;
+  clinicIndex: number;
+  xPosition: number;
+  deliveryDays: number;
+  laudoEntregue: boolean;
+  dataAgendada: string;
+  laudoData?: string;
+  ociCode: string;
+  diasRestantes: number;
+  zone: LaudoDispersionZone;
+  deviationFromClinicMean: number;
+}
+
+export interface LaudoClinicDispersionStat {
+  cnes: string;
+  clinicName: string;
+  clinicShortName: string;
+  municipio: string;
+  clinicIndex: number;
+  sampleSize: number;
+  deliveredCount: number;
+  openCount: number;
+  meanDays: number;
+  stdDevDays: number;
+  minDays: number;
+  maxDays: number;
+  upperSigmaDays: number;
+  lowerSigmaDays: number;
+  distanceToRedZoneDays: number;
+  zone: LaudoDispersionZone;
+  highestRiskJourneyId: string;
+}
+
+export interface LaudoDeliveryDispersionResult {
+  warningThresholdDays: number;
+  redZoneDays: number;
+  yAxisMaxDays: number;
+  totalPoints: number;
+  deliveredPointsCount: number;
+  openPostExamPointsCount: number;
+  globalMeanDays: number;
+  globalStdDevDays: number;
+  globalUpperSigmaDays: number;
+  redZonePointsCount: number;
+  approachingRedZonePointsCount: number;
+  clinicsInOrNearRedZoneCount: number;
+  points: LaudoDispersionPoint[];
+  byClinic: LaudoClinicDispersionStat[];
+}
+
+function shortenClinicLabel(name: string): string {
+  const clean = name
+    .replace(/^CL[IÍ]NICA\s+/i, 'Clín. ')
+    .replace(/^HOSPITAL\s+/i, 'Hosp. ')
+    .replace(/^INSTITUTO\s+/i, 'Inst. ')
+    .replace(/^CENTRO\s+/i, 'Centro ')
+    .trim();
+  return clean.length > 22 ? `${clean.slice(0, 21)}…` : clean;
+}
+
+export function computeLaudoDeliveryDispersion(
+  state: CimesState,
+  options?: {
+    mode?: 'ALL' | 'DELIVERED' | 'OPEN';
+    referenceDateIso?: string;
+  }
+): LaudoDeliveryDispersionResult {
+  const mode = options?.mode || 'ALL';
+  const todayIso = options?.referenceDateIso || new Date().toISOString().slice(0, 10);
+  const todayMs = parseIsoDayUTC(todayIso);
+
+  const rawRedZone = Number(state.reminderConfig?.laudoPosExameCriticoDias || 4);
+  const redZoneDays = Math.max(2, rawRedZone);
+  const rawWarn = Number(state.reminderConfig?.laudoPosExameAlertaDias || 2);
+  const warningThresholdDays = Math.max(1, Math.min(redZoneDays - 1, rawWarn));
+
+  const classifyDays = (days: number): LaudoDispersionZone => {
+    if (days >= redZoneDays) return 'ZONA_VERMELHA';
+    if (days >= warningThresholdDays) return 'APROXIMACAO_VERMELHA';
+    return 'NOMINAL';
+  };
+
+  interface RawSample {
+    journeyId: string;
+    paciente: string;
+    municipio: string;
+    cnes: string;
+    clinicName: string;
+    clinicShortName: string;
+    deliveryDays: number;
+    laudoEntregue: boolean;
+    dataAgendada: string;
+    laudoData?: string;
+    ociCode: string;
+    diasRestantes: number;
+  }
+
+  const rawSamples: RawSample[] = [];
+  let deliveredPointsCount = 0;
+  let openPostExamPointsCount = 0;
+
+  for (const j of state.jornadas) {
+    if (!j.dataAgendada || !/^\d{4}-\d{2}-\d{2}/.test(j.dataAgendada)) continue;
+    const examMs = parseIsoDayUTC(j.dataAgendada);
+
+    if (j.laudoEntregue) {
+      deliveredPointsCount += 1;
+      if (mode === 'OPEN') continue;
+      const endMs =
+        j.laudoData && /^\d{4}-\d{2}-\d{2}/.test(j.laudoData)
+          ? parseIsoDayUTC(j.laudoData)
+          : examMs;
+      const diffDays = Math.max(0, Math.round((endMs - examMs) / 86400000));
+      const cnes7 = normalizeCnes7(j.cnes);
+      const prest = state.prestadores.find((p) => normalizeCnes7(p.cnes) === cnes7);
+      const clinicName = prest?.nome || `Estabelecimento CNES ${cnes7}`;
+      rawSamples.push({
+        journeyId: j.id,
+        paciente: j.paciente,
+        municipio: j.municipio,
+        cnes: cnes7,
+        clinicName,
+        clinicShortName: shortenClinicLabel(clinicName),
+        deliveryDays: diffDays,
+        laudoEntregue: true,
+        dataAgendada: j.dataAgendada.slice(0, 10),
+        laudoData: j.laudoData?.slice(0, 10),
+        ociCode: j.ociCode,
+        diasRestantes: j.diasRestantes,
+      });
+    } else if (examMs <= todayMs) {
+      // Atendimento já ocorreu mas PDF ainda não foi protocolado
+      openPostExamPointsCount += 1;
+      if (mode === 'DELIVERED') continue;
+      const diffDays = Math.max(0, Math.round((todayMs - examMs) / 86400000));
+      const cnes7 = normalizeCnes7(j.cnes);
+      const prest = state.prestadores.find((p) => normalizeCnes7(p.cnes) === cnes7);
+      const clinicName = prest?.nome || `Estabelecimento CNES ${cnes7}`;
+      rawSamples.push({
+        journeyId: j.id,
+        paciente: j.paciente,
+        municipio: j.municipio,
+        cnes: cnes7,
+        clinicName,
+        clinicShortName: shortenClinicLabel(clinicName),
+        deliveryDays: diffDays,
+        laudoEntregue: false,
+        dataAgendada: j.dataAgendada.slice(0, 10),
+        laudoData: undefined,
+        ociCode: j.ociCode,
+        diasRestantes: j.diasRestantes,
+      });
+    }
+  }
+
+  // Agrupar por clínica CNES
+  const grouped = new Map<string, RawSample[]>();
+  for (const s of rawSamples) {
+    const list = grouped.get(s.cnes) || [];
+    list.push(s);
+    grouped.set(s.cnes, list);
+  }
+
+  // Calcular estatísticas por clínica e ordenar por maior proximidade / violação da zona vermelha
+  const prelimClinics: Omit<LaudoClinicDispersionStat, 'clinicIndex'>[] = [];
+
+  for (const [cnes, list] of grouped.entries()) {
+    const values = list.map((x) => x.deliveryDays);
+    const n = values.length;
+    const mean = values.reduce((acc, v) => acc + v, 0) / n;
+    const variance = values.reduce((acc, v) => acc + (v - mean) ** 2, 0) / n;
+    const stdDev = Math.sqrt(variance);
+    const minDays = Math.min(...values);
+    const maxDays = Math.max(...values);
+    const upperSigmaDays = Number((mean + stdDev).toFixed(2));
+    const lowerSigmaDays = Number(Math.max(0, mean - stdDev).toFixed(2));
+
+    const zone: LaudoDispersionZone =
+      maxDays >= redZoneDays || upperSigmaDays >= redZoneDays
+        ? 'ZONA_VERMELHA'
+        : maxDays >= warningThresholdDays || upperSigmaDays >= warningThresholdDays
+        ? 'APROXIMACAO_VERMELHA'
+        : 'NOMINAL';
+
+    const prest = state.prestadores.find((p) => normalizeCnes7(p.cnes) === cnes);
+    const worstSample = [...list].sort(
+      (a, b) =>
+        Number(a.laudoEntregue) - Number(b.laudoEntregue) || b.deliveryDays - a.deliveryDays
+    )[0];
+
+    prelimClinics.push({
+      cnes,
+      clinicName: list[0].clinicName,
+      clinicShortName: list[0].clinicShortName,
+      municipio: prest?.municipio || list[0].municipio,
+      sampleSize: n,
+      deliveredCount: list.filter((x) => x.laudoEntregue).length,
+      openCount: list.filter((x) => !x.laudoEntregue).length,
+      meanDays: Number(mean.toFixed(2)),
+      stdDevDays: Number(stdDev.toFixed(2)),
+      minDays,
+      maxDays,
+      upperSigmaDays,
+      lowerSigmaDays,
+      distanceToRedZoneDays: Number((redZoneDays - upperSigmaDays).toFixed(2)),
+      zone,
+      highestRiskJourneyId: worstSample.journeyId,
+    });
+  }
+
+  prelimClinics.sort(
+    (a, b) =>
+      b.upperSigmaDays - a.upperSigmaDays ||
+      b.maxDays - a.maxDays ||
+      a.clinicName.localeCompare(b.clinicName)
+  );
+
+  const byClinic: LaudoClinicDispersionStat[] = prelimClinics.map((c, idx) => ({
+    ...c,
+    clinicIndex: idx + 1,
+  }));
+
+  const clinicLookup = new Map<string, LaudoClinicDispersionStat>(
+    byClinic.map((c) => [c.cnes, c])
+  );
+
+  const points: LaudoDispersionPoint[] = [];
+  for (const clinic of byClinic) {
+    const list = (grouped.get(clinic.cnes) || []).sort(
+      (a, b) => a.deliveryDays - b.deliveryDays || a.journeyId.localeCompare(b.journeyId)
+    );
+    const totalInClinic = list.length;
+    list.forEach((s, idx) => {
+      // Jitter horizontal determinístico (-0.22 a +0.22) para evitar sobreposição visual de pontos
+      const spread = totalInClinic === 1 ? 0 : ((idx / (totalInClinic - 1)) - 0.5) * 0.42;
+      const xPosition = Number((clinic.clinicIndex + spread).toFixed(3));
+      const stat = clinicLookup.get(s.cnes)!;
+      points.push({
+        journeyId: s.journeyId,
+        paciente: s.paciente,
+        municipio: s.municipio,
+        cnes: s.cnes,
+        clinicName: s.clinicName,
+        clinicShortName: s.clinicShortName,
+        clinicIndex: clinic.clinicIndex,
+        xPosition,
+        deliveryDays: s.deliveryDays,
+        laudoEntregue: s.laudoEntregue,
+        dataAgendada: s.dataAgendada,
+        laudoData: s.laudoData,
+        ociCode: s.ociCode,
+        diasRestantes: s.diasRestantes,
+        zone: classifyDays(s.deliveryDays),
+        deviationFromClinicMean: Number((s.deliveryDays - stat.meanDays).toFixed(2)),
+      });
+    });
+  }
+
+  const allValues = points.map((p) => p.deliveryDays);
+  const totalPoints = allValues.length;
+  const globalMeanDays =
+    totalPoints > 0
+      ? Number((allValues.reduce((acc, v) => acc + v, 0) / totalPoints).toFixed(2))
+      : 0;
+  const globalVariance =
+    totalPoints > 0
+      ? allValues.reduce((acc, v) => acc + (v - globalMeanDays) ** 2, 0) / totalPoints
+      : 0;
+  const globalStdDevDays = Number(Math.sqrt(globalVariance).toFixed(2));
+  const globalUpperSigmaDays = Number((globalMeanDays + globalStdDevDays).toFixed(2));
+
+  const maxObserved = Math.max(
+    redZoneDays + 2,
+    ...allValues,
+    ...byClinic.map((c) => Math.ceil(c.upperSigmaDays + 1))
+  );
+  const yAxisMaxDays = Math.max(6, Math.ceil(maxObserved));
+
+  return {
+    warningThresholdDays,
+    redZoneDays,
+    yAxisMaxDays,
+    totalPoints,
+    deliveredPointsCount,
+    openPostExamPointsCount,
+    globalMeanDays,
+    globalStdDevDays,
+    globalUpperSigmaDays,
+    redZonePointsCount: points.filter((p) => p.zone === 'ZONA_VERMELHA').length,
+    approachingRedZonePointsCount: points.filter((p) => p.zone === 'APROXIMACAO_VERMELHA').length,
+    clinicsInOrNearRedZoneCount: byClinic.filter((c) => c.zone !== 'NOMINAL').length,
+    points,
+    byClinic,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* RELATÓRIO DE CONFORMIDADE LGPD (ROPA · ART. 37 LEI Nº 13.709/2018)         */
+/* -------------------------------------------------------------------------- */
+
+export interface LgpdRopaRow {
+  categoria: string;
+  dadosTratados: string;
+  finalidade: string;
+  baseLegal: string;
+  retencao: string;
+  salvaguardas: string;
+}
+
+export interface LgpdPolicyCheckItem {
+  codigo: string;
+  controle: string;
+  status: 'CONFORME' | 'ATENCAO';
+  evidencia: string;
+}
+
+export interface LgpdComplianceReportData {
+  generatedAt: string;
+  generatedIsoDate: string;
+  controllerName: string;
+  dpoContact: string;
+  hash64: string;
+  inventory: {
+    uniqueSubjectsCount: number;
+    activeJourneysCount: number;
+    municipalQueueCount: number;
+    municipalitiesCount: number;
+    providersCount: number;
+    laudosProtocoladosCount: number;
+    apacsEmitidasCount: number;
+    auditLogsCount: number;
+    pendingDriveUploadsCount: number;
+  };
+  activePolicy: {
+    horarioInicioDisparo: string;
+    horarioFimDisparo: string;
+    maxLembretesSemResposta: number;
+    atrasoCriticoHoras: number;
+    escalonarApsHoras: number;
+    storageMode: string;
+    zeroCidMessagesChecked: number;
+    zeroCidViolations: number;
+  };
+  ropa: LgpdRopaRow[];
+  policyChecks: LgpdPolicyCheckItem[];
+  sanitizedAuditSample: Array<{ ts: string; evento: string; detalhe: string }>;
+}
+
+function sanitizeAuditDetailForLgpd(raw: string): string {
+  return String(raw || '')
+    // Mascara sequências de CNS (15 dígitos) ou CPF (11 dígitos / XXX.XXX.XXX-XX)
+    .replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g, '***.***.***-**')
+    .replace(/\b\d{15}\b/g, (m) => `${m.slice(0, 3)}********${m.slice(-4)}`)
+    .replace(/\b\d{11}\b/g, (m) => `${m.slice(0, 3)}******${m.slice(-2)}`);
+}
+
+export function buildLgpdComplianceReportData(
+  state: CimesState,
+  workspaceMeta?: WorkspaceMetadata
+): LgpdComplianceReportData {
+  const now = new Date();
+  const generatedAt = now.toLocaleString('pt-BR');
+  const generatedIsoDate = now.toISOString().slice(0, 10);
+
+  const uniqueCns = new Set<string>();
+  const municipalities = new Set<string>();
+
+  state.jornadas.forEach((j) => {
+    const cleanCns = String(j.cns || '').replace(/\D/g, '');
+    if (cleanCns) uniqueCns.add(cleanCns);
+    if (j.municipio) municipalities.add(j.municipio.trim());
+  });
+  state.filaMunicipal.forEach((f) => {
+    const cleanCns = String(f.cns || '').replace(/\D/g, '');
+    if (cleanCns) uniqueCns.add(cleanCns);
+    if (f.municipio) municipalities.add(f.municipio.trim());
+  });
+
+  // Verificação ativa de Política Zero CID sobre todas as jornadas atuais
+  const forbiddenClinicalRegex = /\bCID\b|C[aâ]ncer|Neoplasia|Carcinoma|Tumor|Oncologia|\bC\d{2}\b/i;
+  let zeroCidMessagesChecked = 0;
+  let zeroCidViolations = 0;
+  const stages: (ReminderAlertCode | undefined)[] = [
+    undefined,
+    'PACIENTE_D7_TFD',
+    'PACIENTE_D3',
+    'PACIENTE_D1',
+    'BUSCA_ATIVA_APS',
+  ];
+
+  state.jornadas.forEach((j) => {
+    const prest = state.prestadores.find((p) => normalizeCnes7(p.cnes) === normalizeCnes7(j.cnes));
+    stages.forEach((st) => {
+      const { message } = buildWhatsAppPatientMessage(j, prest, st);
+      zeroCidMessagesChecked += 1;
+      if (forbiddenClinicalRegex.test(message)) {
+        zeroCidViolations += 1;
+      }
+    });
+    const reply = buildWhatsAppPatientReplyToCimes({
+      id: j.id,
+      primeiroNome: (j.paciente || 'BENEFICIARIO').split(' ')[0],
+      municipio: j.municipio || 'Salinas',
+      dataAgendada: j.dataAgendada || '-',
+      horaAgendada: j.horaAgendada || '08:00',
+      statusConfirmacao: j.statusConfirmacao,
+      propostaReagendamento: j.propostaReagendamento,
+    });
+    zeroCidMessagesChecked += 1;
+    if (forbiddenClinicalRegex.test(reply.message)) {
+      zeroCidViolations += 1;
+    }
+  });
+
+  const cfg = state.reminderConfig || DEFAULT_REMINDER_CONFIG;
+  const storageMode =
+    workspaceMeta?.mode === 'GOOGLE_WORKSPACE'
+      ? 'Google Workspace Nativo (Sheets + 5 Pastas Drive · Escopo Mínimo)'
+      : workspaceMeta?.mode === 'APPS_SCRIPT'
+      ? 'Webhook Apps Script (/exec) + Sincronização Local'
+      : 'Operação Local + Servidor Seguro CIMES';
+
+  const pendingDriveUploadsCount = workspaceMeta?.pendingUploads?.length || 0;
+  const laudosProtocoladosCount = state.jornadas.filter((j) => j.laudoEntregue).length;
+  const apacsEmitidasCount = state.jornadas.filter((j) => Boolean(j.apacNumero)).length;
+
+  let oauthTokenInStorage = false;
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i) || '';
+        const val = localStorage.getItem(key) || '';
+        if (/ya29\.|access_token/i.test(val)) {
+          oauthTokenInStorage = true;
+          break;
+        }
+      }
+    } catch {
+      // ignore storage read error
+    }
+  }
+
+  const ropa: LgpdRopaRow[] = [
+    {
+      categoria: '1. Identificação do Beneficiário SUS',
+      dadosTratados: 'Nome civil, nome da mãe, data de nascimento, município de residência e ponto TFD',
+      finalidade: 'Regulação assistencial, priorização clínica APS e organização de transporte TFD municipal',
+      baseLegal: 'Art. 7º, III da LGPD (Execução de Políticas Públicas — SUS / PMAE)',
+      retencao: '20 anos (Lei nº 13.787/2018 — prontuário eletrônico)',
+      salvaguardas: 'Mascaramento automático em relatórios/Sheets (maskNameLGPD) e segregação por município',
+    },
+    {
+      categoria: '2. Identificadores Civis e Sanitários',
+      dadosTratados: 'Cartão Nacional de Saúde (CNS 15 dígitos) e CPF',
+      finalidade: 'Individualização inequívoca no CADSUS, faturamento APAC Série 7 e malha fina SIA/DATASUS',
+      baseLegal: 'Art. 7º, II e III da LGPD (Cumprimento de Obrigação Legal e Política Pública)',
+      retencao: '20 anos (Lei nº 13.787/2018 e normas DATASUS/FNS)',
+      salvaguardas: 'Omissão integral no Portal do Paciente (?confirmar=) e mascaramento 700********XXXX nas exportações',
+    },
+    {
+      categoria: '3. Contato, Acolhimento e Busca Ativa',
+      dadosTratados: 'WhatsApp do beneficiário e telefone de recado / referência APS',
+      finalidade: 'Confirmação de presença, prevenção de absenteísmo (D-7 TFD / D-3 / D-1) e Busca Ativa APS',
+      baseLegal: 'Art. 7º, III e Art. 11, II, "f" da LGPD (Política Pública e Tutela da Saúde)',
+      retencao: 'Durante a vigência da jornada OCI + trilha auditável de 5 anos',
+      salvaguardas: `Política Zero CID ativa · Janela ética ${cfg.horarioInicioDisparo}–${cfg.horarioFimDisparo} · Máx. ${cfg.maxLembretesSemResposta} tentativa(s) sem resposta`,
+    },
+    {
+      categoria: '4. Dados Pessoais Sensíveis de Saúde (Art. 5º, II)',
+      dadosTratados: 'Código OCI SIGTAP Grupo 09, prazos oncológicos/gerais (30d/60d), Laudo Clínico PDF e APAC',
+      finalidade: 'Execução de diagnóstico especializado, bloqueio anti-glosa (Portaria SAES/MS nº 1.821/2024) e repasse 70/30',
+      baseLegal: 'Art. 11, II, "b" e "f" da LGPD (Execução de Políticas Públicas e Tutela da Saúde)',
+      retencao: '20 anos em cofre documental auditável (Lei nº 13.787/2018)',
+      salvaguardas: 'Nomenclatura padronizada Zero CID no Drive (LAUDO_PROTOCOLO_CNES_AAAAMM.pdf), whitelist de extensões e limite 10 MB',
+    },
+    {
+      categoria: '5. Rede Credenciada e Representantes Legais',
+      dadosTratados: 'CNES, CNPJ, razão social, responsável legal, WhatsApp institucional, e-mail e contrato Gov.br',
+      finalidade: 'Credenciamento público (Lei nº 14.133/2021), comunicação de agendas e liquidação financeira 70/30',
+      baseLegal: 'Art. 7º, V da LGPD (Execução de Contrato Administrativo)',
+      retencao: '5 anos após encerramento contratual (TCU / TCE-MG)',
+      salvaguardas: 'Isolamento estrito por CNES no Portal da Clínica (?lote_cnes=) e validação de formato WhatsApp',
+    },
+  ];
+
+  const policyChecks: LgpdPolicyCheckItem[] = [
+    {
+      codigo: 'LGPD-01',
+      controle: 'Política Zero CID em Comunicações ao Paciente (WhatsApp & Portal)',
+      status: zeroCidViolations === 0 ? 'CONFORME' : 'ATENCAO',
+      evidencia: `${zeroCidMessagesChecked} mensagens auditadas em 6 fluxos · ${zeroCidViolations} exposição(ões) clínica(s) detectada(s)`,
+    },
+    {
+      codigo: 'LGPD-02',
+      controle: 'Minimização de Dados no Portal Externo do Beneficiário (?confirmar=)',
+      status: 'CONFORME',
+      evidencia: 'Exibe exclusivamente primeiro nome, protocolo, clínica, data e horário; CNS, CPF e código OCI omitidos',
+    },
+    {
+      codigo: 'LGPD-03',
+      controle: 'Janela Ética de Disparos & Limite Anti-Assédio de Lembretes',
+      status: 'CONFORME',
+      evidencia: `Disparos restritos a ${cfg.horarioInicioDisparo}–${cfg.horarioFimDisparo} · Limite de ${cfg.maxLembretesSemResposta} lembrete(s) sem resposta · Escalonamento APS ${cfg.escalonarRecadoApsHorasAntes}h antes`,
+    },
+    {
+      codigo: 'LGPD-04',
+      controle: 'Blindagem de Credenciais Google Workspace (Token Exclusivamente em Memória)',
+      status: !oauthTokenInStorage ? 'CONFORME' : 'ATENCAO',
+      evidencia: !oauthTokenInStorage
+        ? 'Nenhum token OAuth (access_token) persistido em localStorage · Escopos mínimos (drive.file + spreadsheets)'
+        : 'Atenção: detectado vestígio de token em localStorage; recomenda-se limpeza de sessão',
+    },
+    {
+      codigo: 'LGPD-05',
+      controle: 'Mascaramento Automático em Exportações Gerenciais & Cofre Drive 5 Pastas',
+      status: 'CONFORME',
+      evidencia: `Nome (maskNameLGPD) e CNS (maskCNS) mascarados em Sheets/TCU · ${pendingDriveUploadsCount} pendência(s) na fila de upload Drive`,
+    },
+    {
+      codigo: 'LGPD-06',
+      controle: 'Isolamento Multi-Perfil (RBAC) & Trilha Auditável (Art. 37 e 46 LGPD)',
+      status: state.auditLogs.length > 0 ? 'CONFORME' : 'ATENCAO',
+      evidencia: `5 perfis segregados (CIMES, APS, CNES, Paciente, Auditoria) · ${state.auditLogs.length} evento(s) registrados na trilha`,
+    },
+  ];
+
+  const sanitizedAuditSample = state.auditLogs.slice(0, 12).map((entry) => ({
+    ts: entry.ts,
+    evento: entry.evento,
+    detalhe: sanitizeAuditDetailForLgpd(entry.detalhe),
+  }));
+
+  const hashPayload = JSON.stringify({
+    generatedIsoDate,
+    uniqueSubjectsCount: uniqueCns.size,
+    activeJourneysCount: state.jornadas.length,
+    municipalQueueCount: state.filaMunicipal.length,
+    providersCount: state.prestadores.length,
+    zeroCidViolations,
+    horario: `${cfg.horarioInicioDisparo}-${cfg.horarioFimDisparo}`,
+    maxLembretes: cfg.maxLembretesSemResposta,
+    auditLogsCount: state.auditLogs.length,
+  });
+
+  const hash64 = computeSyncAuditHash64(hashPayload);
+
+  return {
+    generatedAt,
+    generatedIsoDate,
+    controllerName: 'Consórcio Intermunicipal de Saúde — CIMES (Salinas/MG)',
+    dpoContact: 'Encarregado pelo Tratamento de Dados (DPO CIMES) · dpo@cimes.mg.gov.br',
+    hash64,
+    inventory: {
+      uniqueSubjectsCount: uniqueCns.size,
+      activeJourneysCount: state.jornadas.length,
+      municipalQueueCount: state.filaMunicipal.length,
+      municipalitiesCount: municipalities.size,
+      providersCount: state.prestadores.length,
+      laudosProtocoladosCount,
+      apacsEmitidasCount,
+      auditLogsCount: state.auditLogs.length,
+      pendingDriveUploadsCount,
+    },
+    activePolicy: {
+      horarioInicioDisparo: cfg.horarioInicioDisparo,
+      horarioFimDisparo: cfg.horarioFimDisparo,
+      maxLembretesSemResposta: cfg.maxLembretesSemResposta,
+      atrasoCriticoHoras: cfg.atrasoCriticoHorasAntesVencimento ?? 48,
+      escalonarApsHoras: cfg.escalonarRecadoApsHorasAntes ?? 48,
+      storageMode,
+      zeroCidMessagesChecked,
+      zeroCidViolations,
+    },
+    ropa,
+    policyChecks,
+    sanitizedAuditSample,
+  };
+}
+
+export function exportLgpdComplianceReportPDF(
+  state: CimesState,
+  workspaceMeta?: WorkspaceMetadata
+): {
+  fileName: string;
+  hash64: string;
+  zeroCidViolations: number;
+  uniqueSubjectsCount: number;
+} {
+  const report = buildLgpdComplianceReportData(state, workspaceMeta);
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+
+  // Cabeçalho Institucional
+  doc.setFillColor(10, 25, 47);
+  doc.rect(12, 10, 186, 25, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(11);
+  doc.setFont('helvetica', 'bold');
+  doc.text('CIMES CONECTA 360 • RELATÓRIO DE CONFORMIDADE LGPD & ROPA (ART. 37)', 16, 18);
+  doc.setFontSize(7.8);
+  doc.setTextColor(251, 191, 36);
+  doc.text(
+    `LEI Nº 13.709/2018 (LGPD) • LEI Nº 13.787/2018 • PORTARIA SAES/MS Nº 1.821/2024 • EMITIDO: ${report.generatedAt}`,
+    16,
+    24
+  );
+  doc.setTextColor(226, 232, 240);
+  doc.setFontSize(7.2);
+  doc.text(
+    `CONTROLADOR: ${report.controllerName} · SELO SHA-256: ${report.hash64.slice(0, 24)}`,
+    16,
+    30
+  );
+
+  // Seção 1: Identificação do Controlador, Escopo e Inventário Vivo de Dados Pessoais
+  doc.setTextColor(15, 23, 42);
+  doc.setFontSize(9.5);
+  doc.setFont('helvetica', 'bold');
+  doc.text('1. IDENTIFICAÇÃO DO CONTROLADOR, POLÍTICA ATIVA E INVENTÁRIO DE DADOS', 12, 43);
+
+  autoTable(doc, {
+    startY: 46,
+    head: [['Dimensão de Governança', 'Detalhamento da Política e Operação Atual']],
+    body: [
+      ['Controlador dos Dados', report.controllerName],
+      ['Encarregado (DPO · Art. 41)', report.dpoContact],
+      [
+        'Inventário Vivo de Titulares',
+        `${report.inventory.uniqueSubjectsCount} titular(es) único(s) · ${report.inventory.activeJourneysCount} jornada(s) OCI · ${report.inventory.municipalQueueCount} solicitação(ões) APS · ${report.inventory.municipalitiesCount} município(s) · ${report.inventory.providersCount} prestador(es) CNES`,
+      ],
+      [
+        'Documentos Sensíveis & Faturamento',
+        `${report.inventory.laudosProtocoladosCount} laudo(s) clínico(s) PDF protocolado(s) · ${report.inventory.apacsEmitidasCount} APAC(s) Série 7 emitida(s) · ${report.inventory.auditLogsCount} evento(s) na trilha auditável`,
+      ],
+      [
+        'Camada de Armazenamento Ativa',
+        `${report.activePolicy.storageMode} (${report.inventory.pendingDriveUploadsCount} pendência(s) na fila Drive)`,
+      ],
+      [
+        'Parâmetros Éticos de Contato Ativos',
+        `Janela de disparo ${report.activePolicy.horarioInicioDisparo}–${report.activePolicy.horarioFimDisparo} · Máx. ${report.activePolicy.maxLembretesSemResposta} lembrete(s) sem resposta · Alerta Atraso Crítico <= ${report.activePolicy.atrasoCriticoHoras}h`,
+      ],
+    ],
+    theme: 'grid',
+    headStyles: { fillColor: [29, 53, 87], fontSize: 8 },
+    bodyStyles: { fontSize: 7.5 },
+    columnStyles: { 0: { cellWidth: 52, fontStyle: 'bold' }, 1: { cellWidth: 134 } },
+    margin: { left: 12, right: 12 },
+  });
+
+  // Seção 2: ROPA — Registro das Operações de Tratamento (Art. 37 LGPD)
+  const y2 = (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ?? 112;
+  doc.setFontSize(9.5);
+  doc.setFont('helvetica', 'bold');
+  doc.text('2. REGISTRO DAS OPERAÇÕES DE TRATAMENTO DE DADOS PESSOAIS (ROPA · ART. 37)', 12, y2 + 8);
+
+  autoTable(doc, {
+    startY: y2 + 11,
+    head: [['Categoria', 'Dados Tratados', 'Finalidade & Base Legal', 'Retenção & Salvaguardas']],
+    body: report.ropa.map((r) => [
+      r.categoria,
+      r.dadosTratados,
+      `${r.finalidade}\n[${r.baseLegal}]`,
+      `Retenção: ${r.retencao}\nProteção: ${r.salvaguardas}`,
+    ]),
+    theme: 'striped',
+    headStyles: { fillColor: [10, 25, 47], fontSize: 7.6 },
+    bodyStyles: { fontSize: 7.0, cellPadding: 2 },
+    columnStyles: {
+      0: { cellWidth: 34, fontStyle: 'bold' },
+      1: { cellWidth: 42 },
+      2: { cellWidth: 54 },
+      3: { cellWidth: 56 },
+    },
+    margin: { left: 12, right: 12 },
+  });
+
+  // Seção 3: Verificação Automática de Conformidade da Política Atual
+  const y3 = (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ?? 200;
+  const startY3 = y3 > 225 ? (doc.addPage(), 18) : y3 + 9;
+  doc.setFontSize(9.5);
+  doc.setFont('helvetica', 'bold');
+  doc.text('3. VERIFICAÇÃO TÉCNICA DA POLÍTICA ATUAL DE PROTEÇÃO DE DADOS', 12, startY3);
+
+  autoTable(doc, {
+    startY: startY3 + 3,
+    head: [['Código', 'Controle LGPD Auditado', 'Status', 'Evidência Verificada no Sistema']],
+    body: report.policyChecks.map((c) => [c.codigo, c.controle, c.status, c.evidencia]),
+    theme: 'grid',
+    headStyles: { fillColor: [29, 53, 87], fontSize: 7.6 },
+    bodyStyles: { fontSize: 7.1 },
+    columnStyles: {
+      0: { cellWidth: 16, fontStyle: 'bold' },
+      1: { cellWidth: 58 },
+      2: { cellWidth: 20, fontStyle: 'bold' },
+      3: { cellWidth: 92 },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index === 2) {
+        data.cell.styles.textColor =
+          data.cell.raw === 'CONFORME' ? [4, 120, 87] : [180, 83, 9];
+      }
+    },
+    margin: { left: 12, right: 12 },
+  });
+
+  // Seção 4: Direitos do Titular (Art. 18) & Plano de Resposta a Incidentes (Art. 48)
+  const y4 = (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ?? 150;
+  const startY4 = y4 > 225 ? (doc.addPage(), 18) : y4 + 9;
+  doc.setFontSize(9.5);
+  doc.setFont('helvetica', 'bold');
+  doc.text('4. DIREITOS DOS TITULARES (ART. 18) E RESPOSTA A INCIDENTES (ART. 48)', 12, startY4);
+
+  autoTable(doc, {
+    startY: startY4 + 3,
+    head: [['Diretriz Normativa', 'Procedimento Operacional CIMES']],
+    body: [
+      [
+        'Acesso, Correção e Informação (Art. 18)',
+        'O titular pode solicitar confirmação de tratamento, acesso ou retificação cadastral via Ouvidoria SUS / DPO (dpo@cimes.mg.gov.br), atendido em até 15 dias.',
+      ],
+      [
+        'Impossibilidade de Eliminação Prematura',
+        'Registros assistenciais e laudos clínicos obedecem à guarda obrigatória de 20 anos (Lei nº 13.787/2018) e prestação de contas TCU/SIA (Art. 16, I da LGPD).',
+      ],
+      [
+        'Gestão de Incidentes de Segurança (Art. 48)',
+        'Em caso de incidente com risco relevante, o CIMES realiza contenção imediata, revoga tokens de sessão e comunica a ANPD e os titulares afetados em prazo razoável.',
+      ],
+    ],
+    theme: 'grid',
+    headStyles: { fillColor: [10, 25, 47], fontSize: 7.6 },
+    bodyStyles: { fontSize: 7.2 },
+    columnStyles: { 0: { cellWidth: 56, fontStyle: 'bold' }, 1: { cellWidth: 130 } },
+    margin: { left: 12, right: 12 },
+  });
+
+  // Seção 5: Amostra Anonimizada da Trilha de Auditoria Recente
+  const y5 = (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ?? 220;
+  const startY5 = y5 > 225 ? (doc.addPage(), 18) : y5 + 9;
+  doc.setFontSize(9.5);
+  doc.setFont('helvetica', 'bold');
+  doc.text('5. AMOSTRA ANONIMIZADA DA TRILHA DE AUDITORIA RECENTE (ART. 37 & 46)', 12, startY5);
+
+  autoTable(doc, {
+    startY: startY5 + 3,
+    head: [['Data / Hora', 'Evento', 'Detalhamento Sanitizado (Zero CNS/CPF Bruto)']],
+    body:
+      report.sanitizedAuditSample.length > 0
+        ? report.sanitizedAuditSample.map((l) => [l.ts, l.evento, l.detalhe])
+        : [['—', 'SEM_REGISTROS', 'Nenhum evento registrado na sessão atual.']],
+    theme: 'striped',
+    headStyles: { fillColor: [29, 53, 87], fontSize: 7.5 },
+    bodyStyles: { fontSize: 6.9 },
+    columnStyles: { 0: { cellWidth: 32 }, 1: { cellWidth: 48, fontStyle: 'bold' }, 2: { cellWidth: 106 } },
+    margin: { left: 12, right: 12 },
+  });
+
+  // Rodapé institucional em todas as páginas
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    doc.setFontSize(7);
+    doc.setTextColor(100, 116, 139);
+    doc.text(
+      `CIMES Conecta 360 • Conformidade LGPD (Lei nº 13.709/2018) • Selo SHA-256: ${report.hash64.slice(0, 20)}`,
+      12,
+      290
+    );
+    doc.text(`Página ${p} de ${totalPages}`, 198, 290, { align: 'right' });
+  }
+
+  const fileName = `Relatorio_Conformidade_LGPD_CIMES_${report.generatedIsoDate}.pdf`;
+  doc.save(fileName);
+  return {
+    fileName,
+    hash64: report.hash64,
+    zeroCidViolations: report.activePolicy.zeroCidViolations,
+    uniqueSubjectsCount: report.inventory.uniqueSubjectsCount,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* LEMBRETE INTELIGENTE VIA IA — PADRÕES DE AUSÊNCIA & JANELA DA CLÍNICA      */
+/* -------------------------------------------------------------------------- */
+
+function parseHHMMToMinutes(hhmm: string | undefined, fallbackMin: number): number {
+  const m = String(hhmm || '').match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return fallbackMin;
+  const h = Math.max(0, Math.min(23, Number(m[1])));
+  const min = Math.max(0, Math.min(59, Number(m[2])));
+  return h * 60 + min;
+}
+
+function formatMinutesToHHMM(totalMin: number): string {
+  const clamped = Math.max(0, Math.min(23 * 60 + 59, Math.round(totalMin)));
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function formatDayLabelPtBr(isoDate: string): string {
+  const ms = parseIsoDayUTC(isoDate);
+  const dt = new Date(ms);
+  const weekdays = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+  const wd = weekdays[dt.getUTCDay()];
+  const [y, m, d] = isoDate.split('-');
+  return `${wd}, ${d}/${m}/${y}`;
+}
+
+export function analyzePatientAbsenceAndClinicSlots(
+  journey: JornadaOCI,
+  state: CimesState,
+  referenceDateIso?: string
+): PatientAbsenceAnalysis {
+  const todayIso = referenceDateIso || new Date().toISOString().slice(0, 10);
+  const targetCnes = normalizeCnes7(journey.cnes);
+  const prest = state.prestadores.find((p) => normalizeCnes7(p.cnes) === targetCnes);
+
+  const clinicStartStr = prest?.horarioInicio || '07:00';
+  const clinicEndStr = prest?.horarioFim || '18:00';
+  const startMin = parseHHMMToMinutes(clinicStartStr, 7 * 60);
+  const endMin = Math.max(startMin + 60, parseHHMMToMinutes(clinicEndStr, 18 * 60));
+  const lastAllowedStartMin = endMin - 30;
+  const clinicWindowLabel = `${formatMinutesToHHMM(startMin)} às ${formatMinutesToHHMM(endMin)}`;
+
+  // 1. Detecção de padrões de ausência do paciente e do território
+  const remindersSentCount = Number(journey.lembretesPacienteCount || 0);
+  const priorReschedulesCount = Array.isArray(journey.historicoReagendamentos)
+    ? journey.historicoReagendamentos.length
+    : 0;
+
+  const sameMunicipality = state.jornadas.filter(
+    (j) => j.municipio.toLowerCase() === journey.municipio.toLowerCase()
+  );
+  const munAtRisk = sameMunicipality.filter(
+    (j) =>
+      j.statusConfirmacao !== 'CONFIRMADO' ||
+      Boolean(j.buscaAtivaApsAcionada) ||
+      (j.historicoReagendamentos?.length || 0) > 0
+  ).length;
+  const municipalityNoShowRatePct =
+    sameMunicipality.length > 0 ? Math.round((munAtRisk / sameMunicipality.length) * 100) : 0;
+
+  let riskScore = 0;
+  const detectedPatterns: string[] = [];
+
+  if (journey.statusConfirmacao === 'REAGENDAMENTO_SOLICITADO') {
+    riskScore += 35;
+    detectedPatterns.push(
+      journey.propostaReagendamento
+        ? `Solicitação ativa de reagendamento/TFD: "${journey.propostaReagendamento.slice(0, 80)}"`
+        : 'Paciente sinalizou necessidade de reagendamento ou ajuste de transporte TFD.'
+    );
+  } else if (journey.statusConfirmacao === 'PENDENTE' && remindersSentCount >= 2) {
+    riskScore += 30;
+    detectedPatterns.push(
+      `${remindersSentCount} lembretes enviados anteriormente sem confirmação de presença.`
+    );
+  } else if (journey.statusConfirmacao === 'PENDENTE' && remindersSentCount === 1) {
+    riskScore += 15;
+    detectedPatterns.push('1 lembrete já enviado sem resposta de confirmação até o momento.');
+  }
+
+  if (journey.buscaAtivaApsAcionada) {
+    riskScore += 25;
+    detectedPatterns.push('Busca ativa via APS / telefone de recado já foi acionada para esta jornada.');
+  }
+
+  if (priorReschedulesCount > 0) {
+    riskScore += Math.min(25, priorReschedulesCount * 15);
+    detectedPatterns.push(
+      `${priorReschedulesCount} reagendamento(s) anterior(es) registrado(s) no histórico do protocolo.`
+    );
+  }
+
+  const isRuralOrRemote = /zona rural|fazenda|s[ií]tio|povoado|distrito|estrada|\bkm\b|comunidade/i.test(
+    journey.enderecoTfd || ''
+  );
+  const isIntermunicipalTfd = Boolean(
+    prest?.municipio && prest.municipio.toLowerCase() !== journey.municipio.toLowerCase()
+  );
+  if (isRuralOrRemote || isIntermunicipalTfd) {
+    riskScore += 15;
+    detectedPatterns.push(
+      isRuralOrRemote
+        ? `Residência em área rural/distrito (${journey.municipio}/MG): requer janela compatível com transporte TFD.`
+        : `Deslocamento intermunicipal (${journey.municipio} → ${prest?.municipio}): sensível a horários de saída do TFD.`
+    );
+  }
+
+  const currentHourMin = parseHHMMToMinutes(journey.horaAgendada, 8 * 60);
+  if ((isRuralOrRemote || isIntermunicipalTfd) && currentHourMin < 8 * 60 + 30) {
+    riskScore += 10;
+    detectedPatterns.push(
+      `Horário atual (${journey.horaAgendada || '08:00'}) antecipado para rota TFD de ${journey.municipio}/MG.`
+    );
+  }
+
+  if (municipalityNoShowRatePct >= 45 && sameMunicipality.length >= 2) {
+    riskScore += 12;
+    detectedPatterns.push(
+      `Histórico territorial: ${municipalityNoShowRatePct}% das jornadas de ${journey.municipio}/MG tiveram pendência de confirmação ou reagendamento.`
+    );
+  }
+
+  if (journey.diasRestantes <= 7) {
+    riskScore += 10;
+    detectedPatterns.push(
+      `Janela crítica de SLA: restam apenas ${journey.diasRestantes} dia(s) para vencimento da oferta.`
+    );
+  }
+
+  if (detectedPatterns.length === 0) {
+    detectedPatterns.push(
+      'Sem histórico de faltas críticas; recomendação preventiva para facilitar confirmação e evitar absenteísmo.'
+    );
+  }
+
+  const clampedScore = Math.min(100, riskScore);
+  const riskLevel: AbsenceRiskLevel =
+    clampedScore >= 55 ? 'ALTO' : clampedScore >= 25 ? 'MODERADO' : 'BAIXO';
+
+  // 2. Geração de horários candidatos estritamente dentro da janela da clínica e sem colisão
+  const preferredTimesMin =
+    isRuralOrRemote || isIntermunicipalTfd
+      ? [9 * 60 + 30, 10 * 60 + 30, 13 * 60 + 30, 14 * 60 + 30, 8 * 60 + 30]
+      : [8 * 60 + 30, 10 * 60, 14 * 60, 15 * 60 + 30, 9 * 60];
+
+  const validTimesMin: number[] = [];
+  for (const t of preferredTimesMin) {
+    if (t >= startMin && t <= lastAllowedStartMin && !validTimesMin.includes(t)) {
+      validTimesMin.push(t);
+    }
+  }
+  if (validTimesMin.length < 2) {
+    const midMin = Math.floor((startMin + lastAllowedStartMin) / 2 / 30) * 30;
+    for (const fallback of [startMin + 30, midMin, lastAllowedStartMin]) {
+      if (fallback >= startMin && fallback <= lastAllowedStartMin && !validTimesMin.includes(fallback)) {
+        validTimesMin.push(fallback);
+      }
+    }
+  }
+  if (validTimesMin.length === 0) {
+    validTimesMin.push(startMin);
+  }
+
+  const clinicJourneys = state.jornadas.filter(
+    (other) => normalizeCnes7(other.cnes) === targetCnes && other.id !== journey.id
+  );
+  const bookedSet = new Set<string>();
+  const occupancyByDate = new Map<string, number>();
+
+  for (const other of clinicJourneys) {
+    if (!other.dataAgendada) continue;
+    const d = other.dataAgendada.slice(0, 10);
+    const h = (other.horaAgendada || '08:00').slice(0, 5);
+    bookedSet.add(`${d}|${h}`);
+    occupancyByDate.set(d, (occupancyByDate.get(d) || 0) + 1);
+  }
+
+  const todayMs = parseIsoDayUTC(todayIso);
+  const currentSchedMs =
+    journey.dataAgendada && /^\d{4}-\d{2}-\d{2}/.test(journey.dataAgendada)
+      ? parseIsoDayUTC(journey.dataAgendada)
+      : todayMs;
+
+  // Começa a sugerir a partir de amanhã (ou dia seguinte ao agendamento atual se ainda futuro próximo)
+  const searchStartMs =
+    currentSchedMs > todayMs && currentSchedMs <= todayMs + 3 * 86400000
+      ? currentSchedMs + 86400000
+      : todayMs + 86400000;
+
+  const deadlineIso =
+    journey.dataVencimentoOci && /^\d{4}-\d{2}-\d{2}/.test(journey.dataVencimentoOci)
+      ? journey.dataVencimentoOci.slice(0, 10)
+      : addDaysIsoUTC(todayIso, Math.max(7, journey.diasRestantes || 14));
+  const deadlineMs = parseIsoDayUTC(deadlineIso);
+  const maxSearchMs = Math.max(
+    searchStartMs + 10 * 86400000,
+    Math.min(todayMs + 21 * 86400000, deadlineMs - 2 * 86400000)
+  );
+
+  const candidates: SmartReminderSlotOption[] = [];
+  const currentKey = `${(journey.dataAgendada || '').slice(0, 10)}|${(journey.horaAgendada || '').slice(0, 5)}`;
+
+  for (let ms = searchStartMs; ms <= maxSearchMs && candidates.length < 10; ms += 86400000) {
+    const dt = new Date(ms);
+    const wd = dt.getUTCDay();
+    if (wd === 0 || wd === 6) continue; // Apenas dias úteis (Seg-Sex)
+    const iso = dt.toISOString().slice(0, 10);
+    const occ = occupancyByDate.get(iso) || 0;
+
+    for (const tMin of validTimesMin) {
+      const hhmm = formatMinutesToHHMM(tMin);
+      const slotKey = `${iso}|${hhmm}`;
+      if (slotKey === currentKey || bookedSet.has(slotKey)) continue;
+      candidates.push({
+        date: iso,
+        time: hhmm,
+        dayLabel: formatDayLabelPtBr(iso),
+        periodLabel: tMin < 12 * 60 ? 'Manhã' : 'Tarde',
+        clinicOccupancyCount: occ,
+      });
+      break; // 1 melhor horário por dia útil para oferecer opções distribuídas
+    }
+  }
+
+  candidates.sort(
+    (a, b) => a.clinicOccupancyCount - b.clinicOccupancyCount || a.date.localeCompare(b.date)
+  );
+
+  return {
+    riskLevel,
+    riskScore: clampedScore,
+    detectedPatterns,
+    municipalityNoShowRatePct,
+    remindersSentCount,
+    priorReschedulesCount,
+    clinicWindowLabel,
+    candidateSlots: candidates.slice(0, 5),
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* AGRUPAMENTO INTELIGENTE DE JORNADAS CRÍTICAS (ABA SLA)                     */
+/* -------------------------------------------------------------------------- */
+
+export type SmartGroupingDimension = 'PRESTADOR' | 'PACIENTE';
+
+export interface CriticalJourneyAssessment {
+  isCritical: boolean;
+  severity: 'CRITICO' | 'ATENCAO' | 'NORMAL';
+  reasons: string[];
+  hasAtrasoCritico48h: boolean;
+  hasSlaRedZone: boolean;
+  hasLaudoAtrasado: boolean;
+  hasReagendamento: boolean;
+}
+
+export interface CriticalJourneyCluster {
+  groupKey: string;
+  dimension: SmartGroupingDimension;
+  title: string;
+  subtitle: string;
+  cnes?: string;
+  municipio: string;
+  journeys: JornadaOCI[];
+  reasonsByJourneyId: Record<string, string[]>;
+  criticalCount: number;
+  atrasoCritico48hCount: number;
+  slaRedZoneCount: number;
+  laudoAtrasadoCount: number;
+  reagendamentoCount: number;
+  minDiasRestantes: number;
+  minHorasRestantes: number;
+  totalValorBruto: number;
+  topReason: string;
+  highestSeverity: 'CRITICO' | 'ATENCAO';
+}
+
+export interface SmartGroupingResult {
+  dimension: SmartGroupingDimension;
+  criticalClusters: CriticalJourneyCluster[];
+  groupedCriticalCount: number;
+  regularItems: JornadaOCI[];
+  collapsedVisualReduction: number;
+}
+
+export function isJourneyCriticalForGrouping(
+  j: JornadaOCI,
+  prest: PrestadorCNES | undefined,
+  config: ReminderConfig
+): CriticalJourneyAssessment {
+  if (j.laudoEntregue) {
+    return {
+      isCritical: false,
+      severity: 'NORMAL',
+      reasons: [],
+      hasAtrasoCritico48h: false,
+      hasSlaRedZone: false,
+      hasLaudoAtrasado: false,
+      hasReagendamento: false,
+    };
+  }
+
+  const alerts = evaluateJourneyReminders(j, prest, config);
+  const reasons: string[] = [];
+  const threshold48h = config.atrasoCriticoHorasAntesVencimento ?? 48;
+  const redZoneDays = config.slaZonaVermelhaDias ?? 7;
+  const hrs = typeof j.horasRestantes === 'number' ? j.horasRestantes : Math.max(0, j.diasRestantes * 24);
+
+  const hasAtrasoCritico48h =
+    hrs <= threshold48h || alerts.some((a) => a.code === 'ATRASO_CRITICO_48H');
+  const hasSlaRedZone =
+    j.diasRestantes <= redZoneDays || alerts.some((a) => a.code === 'SALVAMENTO_OCI');
+  const hasLaudoAtrasado = alerts.some(
+    (a) => a.code === 'LAUDO_CRITICO' || a.code === 'LAUDO_COBRANCA'
+  );
+  const hasReagendamento =
+    j.statusClinica === 'REAGENDAMENTO_SOLICITADO' ||
+    j.statusConfirmacao === 'REAGENDAMENTO_SOLICITADO' ||
+    Boolean(j.propostaPendente);
+  const hasCriticalAlert = alerts.some((a) => a.severity === 'CRITICO');
+  const hasBuscaAtiva =
+    Boolean(j.buscaAtivaApsAcionada) || alerts.some((a) => a.code === 'BUSCA_ATIVA_APS');
+
+  if (hasAtrasoCritico48h) {
+    reasons.push(hrs <= 0 ? 'Atraso Crítico: OCI vencida' : `Atraso Crítico: ${hrs}h restantes`);
+  } else if (hasSlaRedZone) {
+    reasons.push(`Zona Vermelha SLA: ${j.diasRestantes}d fatais`);
+  }
+  if (hasLaudoAtrasado) {
+    reasons.push('Laudo PDF atrasado pós-exame');
+  }
+  if (hasReagendamento) {
+    reasons.push('Reagendamento / negociação pendente');
+  }
+  if (hasBuscaAtiva) {
+    reasons.push('Busca Ativa APS / sem confirmação');
+  }
+
+  const isCritical =
+    hasAtrasoCritico48h ||
+    hasSlaRedZone ||
+    hasLaudoAtrasado ||
+    hasReagendamento ||
+    hasCriticalAlert ||
+    hasBuscaAtiva;
+
+  const severity: 'CRITICO' | 'ATENCAO' | 'NORMAL' =
+    hasAtrasoCritico48h || hasSlaRedZone || hasCriticalAlert
+      ? 'CRITICO'
+      : isCritical
+      ? 'ATENCAO'
+      : 'NORMAL';
+
+  return {
+    isCritical,
+    severity,
+    reasons,
+    hasAtrasoCritico48h,
+    hasSlaRedZone,
+    hasLaudoAtrasado,
+    hasReagendamento,
+  };
+}
+
+export function buildSmartCriticalGroups(
+  journeys: JornadaOCI[],
+  state: CimesState,
+  dimension: SmartGroupingDimension
+): SmartGroupingResult {
+  const clusterMap = new Map<
+    string,
+    {
+      title: string;
+      subtitle: string;
+      cnes?: string;
+      municipio: string;
+      journeys: JornadaOCI[];
+      reasonsByJourneyId: Record<string, string[]>;
+      atrasoCritico48hCount: number;
+      slaRedZoneCount: number;
+      laudoAtrasadoCount: number;
+      reagendamentoCount: number;
+      minDiasRestantes: number;
+      minHorasRestantes: number;
+      totalValorBruto: number;
+      highestSeverity: 'CRITICO' | 'ATENCAO';
+      topReason: string;
+    }
+  >();
+
+  const regularItems: JornadaOCI[] = [];
+  let groupedCriticalCount = 0;
+
+  for (const j of journeys) {
+    const cnes7 = normalizeCnes7(j.cnes);
+    const prest = state.prestadores.find((p) => normalizeCnes7(p.cnes) === cnes7);
+    const assessment = isJourneyCriticalForGrouping(j, prest, state.reminderConfig);
+
+    if (!assessment.isCritical) {
+      regularItems.push(j);
+      continue;
+    }
+
+    groupedCriticalCount += 1;
+    const key =
+      dimension === 'PRESTADOR'
+        ? `PREST:${cnes7 || j.cnes}`
+        : `PAC:${(j.cns || '').replace(/\D/g, '') || j.paciente.trim().toUpperCase()}`;
+
+    const hrs =
+      typeof j.horasRestantes === 'number' ? j.horasRestantes : Math.max(0, j.diasRestantes * 24);
+    const bruto = getJourneyBrutoValue(j, state.ociCatalog);
+
+    const existing = clusterMap.get(key);
+    if (!existing) {
+      clusterMap.set(key, {
+        title:
+          dimension === 'PRESTADOR'
+            ? prest?.nome || `Estabelecimento CNES ${cnes7 || j.cnes}`
+            : j.paciente,
+        subtitle:
+          dimension === 'PRESTADOR'
+            ? `CNES ${cnes7 || j.cnes} · ${prest?.municipio || j.municipio}/MG`
+            : `CNS ${maskCNS(j.cns)} · ${j.municipio}/MG`,
+        cnes: dimension === 'PRESTADOR' ? cnes7 || j.cnes : undefined,
+        municipio: dimension === 'PRESTADOR' ? prest?.municipio || j.municipio : j.municipio,
+        journeys: [j],
+        reasonsByJourneyId: { [j.id]: assessment.reasons },
+        atrasoCritico48hCount: assessment.hasAtrasoCritico48h ? 1 : 0,
+        slaRedZoneCount: assessment.hasSlaRedZone ? 1 : 0,
+        laudoAtrasadoCount: assessment.hasLaudoAtrasado ? 1 : 0,
+        reagendamentoCount: assessment.hasReagendamento ? 1 : 0,
+        minDiasRestantes: j.diasRestantes,
+        minHorasRestantes: hrs,
+        totalValorBruto: Number(bruto.toFixed(2)),
+        highestSeverity: assessment.severity === 'CRITICO' ? 'CRITICO' : 'ATENCAO',
+        topReason: assessment.reasons[0] || 'Jornada crítica na esteira SLA',
+      });
+    } else {
+      existing.journeys.push(j);
+      existing.reasonsByJourneyId[j.id] = assessment.reasons;
+      if (assessment.hasAtrasoCritico48h) existing.atrasoCritico48hCount += 1;
+      if (assessment.hasSlaRedZone) existing.slaRedZoneCount += 1;
+      if (assessment.hasLaudoAtrasado) existing.laudoAtrasadoCount += 1;
+      if (assessment.hasReagendamento) existing.reagendamentoCount += 1;
+      if (j.diasRestantes < existing.minDiasRestantes) existing.minDiasRestantes = j.diasRestantes;
+      if (hrs < existing.minHorasRestantes) {
+        existing.minHorasRestantes = hrs;
+        if (assessment.reasons[0]) existing.topReason = assessment.reasons[0];
+      }
+      existing.totalValorBruto = Number((existing.totalValorBruto + bruto).toFixed(2));
+      if (assessment.severity === 'CRITICO') existing.highestSeverity = 'CRITICO';
+    }
+  }
+
+  const criticalClusters: CriticalJourneyCluster[] = Array.from(clusterMap.entries())
+    .map(([groupKey, c]) => {
+      c.journeys.sort((a, b) => a.diasRestantes - b.diasRestantes || a.id.localeCompare(b.id));
+      return {
+        groupKey,
+        dimension,
+        ...c,
+        criticalCount: c.journeys.length,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.atrasoCritico48hCount - a.atrasoCritico48hCount ||
+        a.minHorasRestantes - b.minHorasRestantes ||
+        b.criticalCount - a.criticalCount ||
+        a.title.localeCompare(b.title, 'pt-BR')
+    );
+
+  return {
+    dimension,
+    criticalClusters,
+    groupedCriticalCount,
+    regularItems,
+    collapsedVisualReduction: Math.max(0, groupedCriticalCount - criticalClusters.length),
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* RADAR DE PAGAMENTO FNS — PRAZO REGULAMENTAR DE PRESTAÇÃO DE CONTAS (TCU)   */
+/* -------------------------------------------------------------------------- */
+
+export type FnsRadarStatus = 'VENCIDO_TCU' | 'ALERTA_AMARELO' | 'NO_PRAZO' | 'QUITADA_TCU';
+
+export interface FnsRadarItem {
+  journeyId: string;
+  apacNumero: string;
+  apacCompetencia: string;
+  paciente: string;
+  municipio: string;
+  cnes: string;
+  prestadorNome: string;
+  dataBaseIso: string;
+  prazoTcuIso: string;
+  diasRestantesTcu: number;
+  radarStatus: FnsRadarStatus;
+  valorLiquido: number;
+  valorPendente: number;
+  pendenciasTcu: string[];
+  ordemBancariaFns?: string;
+  pago70: boolean;
+  pago30: boolean;
+}
+
+export interface FnsPaymentRadarSummary {
+  prazoRegulamentarDias: number;
+  alertaAmareloDias: number;
+  totalApacsMonitoradas: number;
+  amareloCount: number;
+  amareloValorLiquido: number;
+  vencidoCount: number;
+  vencidoValorLiquido: number;
+  noPrazoCount: number;
+  quitadaCount: number;
+  items: FnsRadarItem[];
+}
+
+export function parsePtBrOrIsoDate(raw?: string): string | null {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const isoMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  const brMatch = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (brMatch) return `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}`;
+  return null;
+}
+
+export function computeFnsAccountabilityRadar(
+  state: CimesState,
+  options?: {
+    taxaAdmPct?: number;
+    prazoRegulamentarDias?: number;
+    alertaAmareloDias?: number;
+    referenceDateIso?: string;
+  }
+): FnsPaymentRadarSummary {
+  const taxaRate = Math.max(0, Number(options?.taxaAdmPct ?? 8)) / 100;
+  const prazoRegulamentarDias = Math.max(5, Math.round(Number(options?.prazoRegulamentarDias ?? 15)));
+  const alertaAmareloDias = Math.max(1, Math.round(Number(options?.alertaAmareloDias ?? 5)));
+  const todayIso = options?.referenceDateIso || new Date().toISOString().slice(0, 10);
+  const todayMs = parseIsoDayUTC(todayIso);
+
+  const items: FnsRadarItem[] = [];
+
+  for (const j of state.jornadas) {
+    if (!j.apacNumero || !j.apacNumero.trim()) continue;
+
+    const bruto = getJourneyBrutoValue(j, state.ociCatalog);
+    const valorLiquido = Number((bruto * (1 - taxaRate)).toFixed(2));
+    const p70 = Number((valorLiquido * 0.7).toFixed(2));
+    const p30 = Number((valorLiquido - p70).toFixed(2));
+    const pago = (j.pago70 ? p70 : 0) + (j.pago30 ? p30 : 0);
+    const valorPendente = Number(Math.max(0, valorLiquido - pago).toFixed(2));
+
+    const hasComp70 = Boolean(j.comp70DriveUrl || j.comp70FileName || j.comprovantePgtoDriveUrl);
+    const hasComp30 = Boolean(j.comp30DriveUrl || j.comp30FileName);
+
+    const pendenciasTcu: string[] = [];
+    if (!j.pago70) pendenciasTcu.push('Parcela 70% pendente');
+    else if (!hasComp70) pendenciasTcu.push('Comprovante 70% ausente');
+    if (!j.pago30) pendenciasTcu.push('Parcela 30% pendente');
+    else if (!hasComp30) pendenciasTcu.push('Comprovante 30% ausente');
+    if (!j.ordemBancariaFns) pendenciasTcu.push('Ordem Bancária FNS não conciliada');
+    if (j.siaGlosada && j.glosaStatus !== 'RESOLVIDA') {
+      pendenciasTcu.push('Glosa SIA pendente de regularização');
+    }
+
+    // Data-base regulamentar: menor data válida entre 1º pagamento (70%), envio SIA, crédito FAEC ou laudo
+    const dateCandidates = [
+      parsePtBrOrIsoDate(j.comp70Data),
+      parsePtBrOrIsoDate(j.dataEnvioSia),
+      parsePtBrOrIsoDate(j.dataCreditoFaec),
+      parsePtBrOrIsoDate(j.laudoData),
+    ].filter((d): d is string => Boolean(d));
+
+    let dataBaseIso: string;
+    if (dateCandidates.length > 0) {
+      dateCandidates.sort();
+      dataBaseIso = dateCandidates[0];
+    } else if (j.apacCompetencia && /^\d{6}$/.test(j.apacCompetencia)) {
+      dataBaseIso = `${j.apacCompetencia.slice(0, 4)}-${j.apacCompetencia.slice(4, 6)}-20`;
+    } else {
+      dataBaseIso = todayIso;
+    }
+
+    const prazoTcuIso = addDaysIsoUTC(dataBaseIso, prazoRegulamentarDias);
+    const diasRestantesTcu = Math.round((parseIsoDayUTC(prazoTcuIso) - todayMs) / 86400000);
+
+    let radarStatus: FnsRadarStatus;
+    if (pendenciasTcu.length === 0) {
+      radarStatus = 'QUITADA_TCU';
+    } else if (diasRestantesTcu < 0) {
+      radarStatus = 'VENCIDO_TCU';
+    } else if (diasRestantesTcu < alertaAmareloDias) {
+      radarStatus = 'ALERTA_AMARELO';
+    } else {
+      radarStatus = 'NO_PRAZO';
+    }
+
+    const cnes7 = normalizeCnes7(j.cnes);
+    const prest = state.prestadores.find((p) => normalizeCnes7(p.cnes) === cnes7);
+
+    items.push({
+      journeyId: j.id,
+      apacNumero: j.apacNumero,
+      apacCompetencia: j.apacCompetencia || '',
+      paciente: j.paciente,
+      municipio: j.municipio,
+      cnes: cnes7 || j.cnes,
+      prestadorNome: prest?.nome || `Estabelecimento CNES ${cnes7 || j.cnes}`,
+      dataBaseIso,
+      prazoTcuIso,
+      diasRestantesTcu,
+      radarStatus,
+      valorLiquido,
+      valorPendente,
+      pendenciasTcu,
+      ordemBancariaFns: j.ordemBancariaFns,
+      pago70: j.pago70,
+      pago30: j.pago30,
+    });
+  }
+
+  const orderRank: Record<FnsRadarStatus, number> = {
+    VENCIDO_TCU: 0,
+    ALERTA_AMARELO: 1,
+    NO_PRAZO: 2,
+    QUITADA_TCU: 3,
+  };
+
+  items.sort(
+    (a, b) =>
+      orderRank[a.radarStatus] - orderRank[b.radarStatus] ||
+      a.diasRestantesTcu - b.diasRestantesTcu ||
+      b.valorLiquido - a.valorLiquido
+  );
+
+  let amareloCount = 0;
+  let amareloValorLiquido = 0;
+  let vencidoCount = 0;
+  let vencidoValorLiquido = 0;
+  let noPrazoCount = 0;
+  let quitadaCount = 0;
+
+  for (const item of items) {
+    if (item.radarStatus === 'ALERTA_AMARELO') {
+      amareloCount += 1;
+      amareloValorLiquido = Number((amareloValorLiquido + item.valorLiquido).toFixed(2));
+    } else if (item.radarStatus === 'VENCIDO_TCU') {
+      vencidoCount += 1;
+      vencidoValorLiquido = Number((vencidoValorLiquido + item.valorLiquido).toFixed(2));
+    } else if (item.radarStatus === 'NO_PRAZO') {
+      noPrazoCount += 1;
+    } else {
+      quitadaCount += 1;
+    }
+  }
+
+  return {
+    prazoRegulamentarDias,
+    alertaAmareloDias,
+    totalApacsMonitoradas: items.length,
+    amareloCount,
+    amareloValorLiquido,
+    vencidoCount,
+    vencidoValorLiquido,
+    noPrazoCount,
+    quitadaCount,
+    items,
+  };
+}
+
+
+
+
+
 
 

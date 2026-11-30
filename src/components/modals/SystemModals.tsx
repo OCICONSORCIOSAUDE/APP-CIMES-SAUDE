@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Bell,
   Building2,
+  Calendar,
   Check,
   CheckCircle2,
   Clock,
@@ -14,6 +15,7 @@ import {
   ExternalLink,
   FileSpreadsheet,
   FolderOpen,
+  Loader2,
   LogOut,
   Mail,
   MessageSquare,
@@ -22,6 +24,7 @@ import {
   RotateCcw,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -36,6 +39,7 @@ import {
   PrestadorUpdatePayload,
   ReminderAlertCode,
   ReminderConfig,
+  SmartReminderAiResult,
   WhatsAppPreviewPayload,
   WorkspaceConfirmAction,
   WorkspaceMetadata,
@@ -2466,18 +2470,36 @@ interface WhatsAppPreviewModalProps {
 
 export const WhatsAppPreviewModal: React.FC<WhatsAppPreviewModalProps> = ({ payload, onClose }) => {
   const [copied, setCopied] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiResult, setAiResult] = useState<SmartReminderAiResult | null>(null);
+  const [useAiMessage, setUseAiMessage] = useState(false);
+  const [rescheduleApplied, setRescheduleApplied] = useState(false);
 
   useEffect(() => {
     setCopied(false);
+    setAiLoading(false);
+    setAiError(null);
+    setAiResult(null);
+    setUseAiMessage(false);
+    setRescheduleApplied(false);
   }, [payload]);
 
   if (!payload) return null;
 
-  const waHref = `https://wa.me/55${payload.phone}?text=${encodeURIComponent(payload.message)}`;
+  const smartCtx = payload.patientSmartReminderContext;
+  const activeMessage = useAiMessage && aiResult ? aiResult.whatsappMessage : payload.message;
+  const waHref = `https://wa.me/55${payload.phone}?text=${encodeURIComponent(activeMessage)}`;
+
+  const formatDateBR = (iso: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+    const [y, m, d] = iso.split('-');
+    return `${d}/${m}/${y}`;
+  };
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(payload.message);
+      await navigator.clipboard.writeText(activeMessage);
       setCopied(true);
       setTimeout(() => setCopied(false), 2500);
     } catch {
@@ -2485,15 +2507,86 @@ export const WhatsAppPreviewModal: React.FC<WhatsAppPreviewModalProps> = ({ payl
     }
   };
 
+  const handleGenerateSmartReminder = async () => {
+    if (!smartCtx) return;
+    setAiLoading(true);
+    setAiError(null);
+    setRescheduleApplied(false);
+    try {
+      const response = await fetch('/api/ai/smart-patient-reminder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          protocolId: smartCtx.protocolId,
+          firstName: smartCtx.firstName,
+          municipio: smartCtx.municipio,
+          clinicName: smartCtx.clinicName,
+          clinicAddress: smartCtx.clinicAddress,
+          clinicHours: smartCtx.clinicHours,
+          currentDate: smartCtx.currentDate,
+          currentTime: smartCtx.currentTime,
+          daysRemainingSla: smartCtx.daysRemainingSla,
+          absenceRiskLevel: smartCtx.analysis.riskLevel,
+          detectedPatterns: smartCtx.analysis.detectedPatterns,
+          candidateSlots: smartCtx.analysis.candidateSlots,
+          magicLink: smartCtx.magicLink,
+        }),
+      });
+
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'O endpoint de IA requer o servidor Express CIMES ativo (indisponível em hospedagem estática).'
+        );
+      }
+      const data = await response.json();
+      if (!response.ok || !data?.ok || !data?.result) {
+        throw new Error(data?.error || `Falha na geração inteligente (HTTP ${response.status}).`);
+      }
+      setAiResult(data.result as SmartReminderAiResult);
+      setUseAiMessage(true);
+    } catch (err: unknown) {
+      setAiError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível gerar o Lembrete Inteligente via IA agora.'
+      );
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleApplySuggestedSlot = () => {
+    if (!smartCtx || !aiResult || !payload.onApplyAiReschedule) return;
+    payload.onApplyAiReschedule(
+      smartCtx.journeyId,
+      aiResult.suggestedDate,
+      aiResult.suggestedTime,
+      `Sugestão IA (Risco ${smartCtx.analysis.riskLevel}): ${aiResult.slotRationale}`
+    );
+    setRescheduleApplied(true);
+  };
+
+  const riskTone =
+    smartCtx?.analysis.riskLevel === 'ALTO'
+      ? 'text-red-700 bg-red-50 border-red-200'
+      : smartCtx?.analysis.riskLevel === 'MODERADO'
+      ? 'text-amber-800 bg-amber-50 border-amber-200'
+      : 'text-emerald-800 bg-emerald-50 border-emerald-200';
+
   return (
     <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
-      <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full p-6 space-y-4">
+      <div
+        className={`bg-white border border-slate-200 rounded-xl w-full p-6 space-y-4 max-h-[92vh] overflow-y-auto ${
+          smartCtx ? 'max-w-2xl' : 'max-w-lg'
+        }`}
+      >
         <div className="flex items-start justify-between border-b border-slate-200 pb-3">
           <div>
             <div className="text-[11px] font-semibold text-emerald-700">{payload.title}</div>
             <h3 className="font-bold text-navy-900 text-base mt-0.5">
               {payload.recipientName}{' '}
-              <span className="font-mono text-xs text-slate-500 font-normal">
+              <span className="font-mono text-xs text-slate-500 font-normal tabular-nums">
                 (+55 {payload.phone})
               </span>
             </h3>
@@ -2503,15 +2596,152 @@ export const WhatsAppPreviewModal: React.FC<WhatsAppPreviewModalProps> = ({ payl
           </button>
         </div>
 
-        <pre className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 text-xs text-slate-800 whitespace-pre-wrap font-sans leading-relaxed max-h-64 overflow-y-auto">
-          {payload.message}
-        </pre>
+        {smartCtx && (
+          <div className="border border-slate-200 rounded-lg bg-slate-50/70 p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-xs font-bold text-navy-900">
+                  <Sparkles className="w-4 h-4 text-sky-700 shrink-0" />
+                  <span>Lembrete Inteligente via IA · Anti-Absenteísmo (Zero CID)</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600 tabular-nums">
+                  <span>
+                    Risco de ausência:{' '}
+                    <strong className={`px-1.5 py-0.5 rounded border text-[10px] ${riskTone}`}>
+                      {smartCtx.analysis.riskLevel} ({smartCtx.analysis.riskScore}/100)
+                    </strong>
+                  </span>
+                  <span>
+                    Janela da clínica: <strong className="text-slate-800">{smartCtx.clinicHours}</strong>
+                  </span>
+                  <span>
+                    Vagas disponíveis:{' '}
+                    <strong className="text-slate-800">{smartCtx.analysis.candidateSlots.length} opções livres</strong>
+                  </span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleGenerateSmartReminder}
+                disabled={aiLoading || smartCtx.analysis.candidateSlots.length === 0}
+                className="px-3.5 py-2 rounded-lg bg-navy-900 hover:bg-navy-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {aiLoading ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Analisando padrões...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {aiResult ? 'Regerar com IA' : 'Gerar Lembrete Inteligente via IA'}
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="border-t border-slate-200/80 pt-2.5">
+              <div className="text-[11px] font-semibold text-slate-600 mb-1">
+                Padrões detectados nesta jornada ({smartCtx.municipio}/MG):
+              </div>
+              <ul className="space-y-1 text-xs text-slate-700">
+                {smartCtx.analysis.detectedPatterns.slice(0, 4).map((pattern, idx) => (
+                  <li key={idx} className="flex items-start gap-1.5">
+                    <span className="text-slate-400 select-none">•</span>
+                    <span>{pattern}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            {aiError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                <span>{aiError}</span>
+              </div>
+            )}
+
+            {aiResult && (
+              <div className="rounded-lg border border-sky-200 bg-white p-3.5 space-y-2.5">
+                <div className="text-xs text-slate-700 leading-relaxed">
+                  <span className="font-semibold text-navy-900">Diagnóstico de ausência (IA): </span>
+                  {aiResult.absenceAnalysis}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-2.5">
+                  <div className="space-y-0.5">
+                    <div className="text-[11px] font-semibold text-sky-800 inline-flex items-center gap-1.5">
+                      <Calendar className="w-3.5 h-3.5" />
+                      Reagendamento sugerido dentro da janela ({smartCtx.clinicHours}):
+                    </div>
+                    <div className="text-sm font-bold text-navy-900 tabular-nums">
+                      {formatDateBR(aiResult.suggestedDate)} às {aiResult.suggestedTime}
+                    </div>
+                    <div className="text-[11px] text-slate-600">{aiResult.slotRationale}</div>
+                  </div>
+
+                  {payload.onApplyAiReschedule && (
+                    <button
+                      type="button"
+                      onClick={handleApplySuggestedSlot}
+                      disabled={rescheduleApplied}
+                      className={`px-3 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                        rescheduleApplied
+                          ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                          : 'bg-sky-700 hover:bg-sky-800 text-white'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {rescheduleApplied ? 'Reagendamento Aplicado' : 'Aplicar Reagendamento Sugerido'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-slate-600">
+              {useAiMessage && aiResult
+                ? 'Prévia da Mensagem WhatsApp (Gerada via IA · Zero CID)'
+                : 'Prévia da Mensagem WhatsApp (Modelo Padrão · Zero CID)'}
+            </span>
+            {aiResult && (
+              <div className="inline-flex rounded-md border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setUseAiMessage(true)}
+                  className={`px-2 py-0.5 rounded cursor-pointer ${
+                    useAiMessage ? 'bg-white text-navy-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  Texto IA
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUseAiMessage(false)}
+                  className={`px-2 py-0.5 rounded cursor-pointer ${
+                    !useAiMessage ? 'bg-white text-navy-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  Texto Padrão
+                </button>
+              </div>
+            )}
+          </div>
+          <pre className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 text-xs text-slate-800 whitespace-pre-wrap font-sans leading-relaxed max-h-60 overflow-y-auto">
+            {activeMessage}
+          </pre>
+        </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
           <div className="flex flex-wrap gap-1.5">
             <button
               onClick={handleCopy}
-              className="px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               {copied ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
               {copied ? 'Copiado' : 'Copiar Texto'}
@@ -2522,7 +2752,7 @@ export const WhatsAppPreviewModal: React.FC<WhatsAppPreviewModalProps> = ({ payl
                   onClose();
                   payload.onOpenMagicLink?.();
                 }}
-                className="px-3 py-2 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-900 font-semibold cursor-pointer"
+                className="px-3 py-2 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-900 font-semibold whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {payload.magicLinkLabel || 'Testar Link Mágico'}
               </button>
@@ -2532,7 +2762,7 @@ export const WhatsAppPreviewModal: React.FC<WhatsAppPreviewModalProps> = ({ payl
             href={waHref}
             target="_blank"
             rel="noopener noreferrer"
-            className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold inline-flex items-center gap-1.5"
+            className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             Abrir no WhatsApp
             <ExternalLink className="w-3.5 h-3.5" />

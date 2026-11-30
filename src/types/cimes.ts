@@ -338,6 +338,51 @@ export interface ToastMessage {
   linkLabel?: string;
 }
 
+export type AbsenceRiskLevel = 'ALTO' | 'MODERADO' | 'BAIXO';
+
+export interface SmartReminderSlotOption {
+  date: string;
+  time: string;
+  dayLabel: string;
+  periodLabel: 'Manhã' | 'Tarde';
+  clinicOccupancyCount: number;
+}
+
+export interface PatientAbsenceAnalysis {
+  riskLevel: AbsenceRiskLevel;
+  riskScore: number;
+  detectedPatterns: string[];
+  municipalityNoShowRatePct: number;
+  remindersSentCount: number;
+  priorReschedulesCount: number;
+  clinicWindowLabel: string;
+  candidateSlots: SmartReminderSlotOption[];
+}
+
+export interface SmartReminderAiResult {
+  absenceAnalysis: string;
+  suggestedDate: string;
+  suggestedTime: string;
+  slotRationale: string;
+  whatsappMessage: string;
+}
+
+export interface PatientSmartReminderContext {
+  journeyId: string;
+  protocolId: string;
+  firstName: string;
+  municipio: string;
+  clinicName: string;
+  clinicAddress: string;
+  clinicHours: string;
+  slotsLivres: number;
+  currentDate: string;
+  currentTime: string;
+  daysRemainingSla: number;
+  magicLink: string;
+  analysis: PatientAbsenceAnalysis;
+}
+
 export interface WhatsAppPreviewPayload {
   title: string;
   recipientName: string;
@@ -346,6 +391,13 @@ export interface WhatsAppPreviewPayload {
   magicLink?: string;
   magicLinkLabel?: string;
   onOpenMagicLink?: () => void;
+  patientSmartReminderContext?: PatientSmartReminderContext;
+  onApplyAiReschedule?: (
+    journeyId: string,
+    novaData: string,
+    novaHora: string,
+    motivo: string
+  ) => void;
 }
 
 export interface PatientPortalView {

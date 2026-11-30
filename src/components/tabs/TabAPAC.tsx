@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import { AlertTriangle, CheckCheck, FileCode2, MailCheck, RotateCcw, Send } from 'lucide-react';
-import { CimesState, GlosaWorkflowStatus } from '../../types/cimes';
+import { CimesState, GlosaWorkflowStatus, ReminderAlertCode } from '../../types/cimes';
 import { formatBRL, getJourneyBrutoValue } from '../../utils/cimesUtils';
+import { SiaFinancialImpactSimulator } from './SiaFinancialImpactSimulator';
 
 interface TabAPACProps {
   state: CimesState;
   competencia: string;
+  taxaAdm: number;
   onChangeCompetencia: (comp: string) => void;
   onExportSiaTxt: () => void;
   onIssueSingle: (id: string, seq: number) => void;
@@ -13,6 +15,8 @@ interface TabAPACProps {
   onAdvanceAllToSia: () => void;
   onAdvanceStage: (id: string) => void;
   onSendFaturamentoEmail: (email: string) => void;
+  onWhatsAppClinic?: (id: string, stageCode?: ReminderAlertCode) => void;
+  onOpenRaioX?: (id: string) => void;
   onUpdateGlosaWorkflow: (
     id: string,
     payload: {
@@ -35,6 +39,7 @@ const MOTIVOS_GLOSA = [
 export const TabAPAC: React.FC<TabAPACProps> = ({
   state,
   competencia,
+  taxaAdm,
   onChangeCompetencia,
   onExportSiaTxt,
   onIssueSingle,
@@ -42,6 +47,8 @@ export const TabAPAC: React.FC<TabAPACProps> = ({
   onAdvanceAllToSia,
   onAdvanceStage,
   onSendFaturamentoEmail,
+  onWhatsAppClinic,
+  onOpenRaioX,
   onUpdateGlosaWorkflow,
 }) => {
   const [faturamentoEmail, setFaturamentoEmail] = useState('faturamento@cimes.mg.gov.br');
@@ -143,6 +150,15 @@ export const TabAPAC: React.FC<TabAPACProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Simulador de Impacto Financeiro — Fechamento Arquivo Magnético SIA */}
+      <SiaFinancialImpactSimulator
+        state={state}
+        competencia={competencia}
+        taxaAdm={taxaAdm}
+        onWhatsAppClinic={onWhatsAppClinic}
+        onOpenRaioX={onOpenRaioX}
+      />
 
       {/* Glosa Treatment Strip (shown when active glosas exist) */}
       {glosasAtivas.length > 0 && (

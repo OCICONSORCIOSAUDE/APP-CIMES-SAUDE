@@ -8,6 +8,7 @@ import {
   ExternalLink,
   FileBarChart2,
   Kanban,
+  Layers,
   List,
   MapPin,
   MessageSquare,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import { CimesState, JornadaOCI, ReminderAlertCode } from '../../types/cimes';
 import {
+  buildSmartCriticalGroups,
   computeLeanFlowMetrics,
   computeLeanPerformanceByProvider,
   evaluateJourneyReminders,
@@ -25,7 +27,10 @@ import {
   getDaysDiffFromToday,
   getJourneyBrutoValue,
   maskCNS,
+  SmartGroupingDimension,
 } from '../../utils/cimesUtils';
+import { LaudoDeliveryScatterChart } from './LaudoDeliveryScatterChart';
+import { EnrichedSlaItem, SmartCriticalGroupingPanel } from './SmartCriticalGroupingPanel';
 
 interface TabSLAProps {
   state: CimesState;
@@ -59,6 +64,8 @@ export const TabSLA: React.FC<TabSLAProps> = ({
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('TODOS');
   const [viewMode, setViewMode] = useState<'tabela' | 'kanban'>('tabela');
+  const [smartGroupingEnabled, setSmartGroupingEnabled] = useState(true);
+  const [groupingDimension, setGroupingDimension] = useState<SmartGroupingDimension>('PRESTADOR');
 
   const lean = useMemo(() => computeLeanFlowMetrics(state), [state]);
   const leanPerf = useMemo(() => computeLeanPerformanceByProvider(state), [state]);
@@ -140,19 +147,41 @@ export const TabSLA: React.FC<TabSLAProps> = ({
     });
   }, [journeyWithAlerts, search, statusFilter]);
 
+  const enrichedLookup = useMemo(() => {
+    const map = new Map<string, EnrichedSlaItem>();
+    journeyWithAlerts.forEach((item) => map.set(item.journey.id, item));
+    return map;
+  }, [journeyWithAlerts]);
+
+  const smartGrouping = useMemo(
+    () =>
+      buildSmartCriticalGroups(
+        filteredItems.map((i) => i.journey),
+        state,
+        groupingDimension
+      ),
+    [filteredItems, state, groupingDimension]
+  );
+
+  const displayedFlatItems = useMemo(() => {
+    if (!smartGroupingEnabled) return filteredItems;
+    const regularIds = new Set(smartGrouping.regularItems.map((j) => j.id));
+    return filteredItems.filter((item) => regularIds.has(item.journey.id));
+  }, [smartGroupingEnabled, filteredItems, smartGrouping.regularItems]);
+
   const kanbanColumns = useMemo(() => {
-    const col1 = filteredItems.filter(
+    const col1 = displayedFlatItems.filter(
       ({ journey: j }) => !j.laudoEntregue && j.statusClinica !== 'ACEITO'
     );
-    const col2 = filteredItems.filter(
+    const col2 = displayedFlatItems.filter(
       ({ journey: j }) =>
         !j.laudoEntregue && j.statusClinica === 'ACEITO' && j.statusConfirmacao !== 'CONFIRMADO'
     );
-    const col3 = filteredItems.filter(
+    const col3 = displayedFlatItems.filter(
       ({ journey: j }) =>
         !j.laudoEntregue && j.statusClinica === 'ACEITO' && j.statusConfirmacao === 'CONFIRMADO'
     );
-    const col4 = filteredItems.filter(({ journey: j }) => j.laudoEntregue);
+    const col4 = displayedFlatItems.filter(({ journey: j }) => j.laudoEntregue);
     return [
       {
         id: 'aceite',
@@ -179,7 +208,7 @@ export const TabSLA: React.FC<TabSLAProps> = ({
         items: col4,
       },
     ];
-  }, [filteredItems]);
+  }, [displayedFlatItems]);
 
   const renderSlaStatus = (j: JornadaOCI) => {
     if (j.laudoEntregue) {
@@ -648,6 +677,15 @@ export const TabSLA: React.FC<TabSLAProps> = ({
         </div>
       )}
 
+      {/* Recharts: Dispersão de Tempo de Entrega de Laudo & Desvio Padrão (σ) */}
+      <LaudoDeliveryScatterChart
+        state={state}
+        onWhatsAppClinic={onWhatsAppClinic}
+        onOpenClinicPortal={onOpenClinicPortal}
+        onOpenFull360={onOpenFull360}
+        onOpenReminderConfig={() => onOpenBulkReminders('config')}
+      />
+
       {/* Filter & View Switcher Container */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
@@ -681,32 +719,86 @@ export const TabSLA: React.FC<TabSLAProps> = ({
             </div>
           </div>
 
-          {/* Lean View Toggle */}
-          <div className="flex items-center p-1 bg-slate-100 rounded-lg text-xs shrink-0">
+          {/* Smart Grouping + Lean View Toggle */}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
-              onClick={() => setViewMode('tabela')}
-              className={`px-3 py-1.5 rounded-md font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
-                viewMode === 'tabela'
-                  ? 'bg-white text-navy-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+              type="button"
+              onClick={() => setSmartGroupingEnabled((prev) => !prev)}
+              aria-pressed={smartGroupingEnabled}
+              className={`px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                smartGroupingEnabled
+                  ? 'border-rose-300 bg-rose-50 text-rose-900 hover:bg-rose-100'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
               }`}
             >
-              <List className="w-3.5 h-3.5" />
-              Tabela
+              <Layers className="w-3.5 h-3.5" />
+              Agrupamento Inteligente: {smartGroupingEnabled ? 'Ativo' : 'Desativado'}
             </button>
-            <button
-              onClick={() => setViewMode('kanban')}
-              className={`px-3 py-1.5 rounded-md font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
-                viewMode === 'kanban'
-                  ? 'bg-white text-navy-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Kanban className="w-3.5 h-3.5" />
-              Esteira Kanban
-            </button>
+
+            <div className="flex items-center p-1 bg-slate-100 rounded-lg text-xs shrink-0">
+              <button
+                onClick={() => setViewMode('tabela')}
+                className={`px-3 py-1.5 rounded-md font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                  viewMode === 'tabela'
+                    ? 'bg-white text-navy-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" />
+                Tabela
+              </button>
+              <button
+                onClick={() => setViewMode('kanban')}
+                className={`px-3 py-1.5 rounded-md font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                  viewMode === 'kanban'
+                    ? 'bg-white text-navy-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Kanban className="w-3.5 h-3.5" />
+                Esteira Kanban
+              </button>
+            </div>
           </div>
         </div>
+
+        {/* SMART CRITICAL GROUPING EXPANDABLE CARDS */}
+        {smartGroupingEnabled && (
+          <SmartCriticalGroupingPanel
+            state={state}
+            grouping={smartGrouping}
+            enrichedLookup={enrichedLookup}
+            dimension={groupingDimension}
+            onChangeDimension={setGroupingDimension}
+            renderSlaStatus={renderSlaStatus}
+            onWhatsAppPatient={onWhatsAppPatient}
+            onWhatsAppClinic={onWhatsAppClinic}
+            onManualConfirm={onManualConfirm}
+            onOpenFull360={onOpenFull360}
+            onPreviewPatientPortal={onPreviewPatientPortal}
+            onOpenClinicPortal={onOpenClinicPortal}
+            onApproveClinicProposal={onApproveClinicProposal}
+            onOpenCimesCounterProposal={onOpenCimesCounterProposal}
+          />
+        )}
+
+        {smartGroupingEnabled && (
+          <div className="px-4 py-2 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+            <span className="font-semibold text-navy-900 tabular-nums">
+              Demais Jornadas Regulares na Esteira ({displayedFlatItems.length})
+            </span>
+            <span>
+              Jornadas críticas já consolidadas nos cards expansíveis acima.{' '}
+              <button
+                type="button"
+                onClick={() => setSmartGroupingEnabled(false)}
+                className="underline text-sky-700 hover:text-sky-900 font-semibold cursor-pointer"
+              >
+                Ver todas sem agrupamento ({filteredItems.length})
+              </button>
+            </span>
+          </div>
+        )}
 
         {/* VIEW 1: OPERATIONAL TABLE */}
         {viewMode === 'tabela' ? (
@@ -723,14 +815,16 @@ export const TabSLA: React.FC<TabSLAProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredItems.length === 0 ? (
+                {displayedFlatItems.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-10 text-center text-slate-500">
-                      Nenhuma jornada encontrada para o filtro selecionado.
+                      {smartGroupingEnabled && smartGrouping.groupedCriticalCount > 0
+                        ? 'Todas as jornadas filtradas estão em status crítico e consolidadas nos cards expansíveis acima.'
+                        : 'Nenhuma jornada encontrada para o filtro selecionado.'}
                     </td>
                   </tr>
                 ) : (
-                  filteredItems.map(({ journey: j, prest, topPatientAlert, topOciAlert }) => {
+                  displayedFlatItems.map(({ journey: j, prest, topPatientAlert, topOciAlert }) => {
                     const liquido = getJourneyBrutoValue(j, state.ociCatalog) * 0.92;
                     return (
                       <tr key={j.id} className="hover:bg-slate-50/80 transition-colors">

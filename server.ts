@@ -3,7 +3,7 @@ import express, { Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import { createInitialState, DEFAULT_REMINDER_CONFIG } from './src/data/initialState.ts';
 import type {
@@ -1093,6 +1093,252 @@ async function startServer() {
       const msg = err instanceof Error ? err.message : 'Erro ao consultar Google Maps Grounding.';
       if (/429|quota|RESOURCE_EXHAUSTED|OVER_QUERY_LIMIT/i.test(msg)) {
         return res.status(429).json({ error: 'Cota excedida ao consultar o Google Maps Grounding.' });
+      }
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // 4. Server-side AI Smart Patient Reminder (Zero CID / LGPD Minimized) using gemini-4-hydrogen
+  app.post('/api/ai/smart-patient-reminder', async (req: Request, res: Response) => {
+    try {
+      const body = req.body || {};
+      const protocolId = normalizeProtocolServer(body.protocolId);
+      const firstName = sanitizeText(body.firstName, 40).split(/\s+/)[0] || '';
+      const municipio = sanitizeText(body.municipio, 80) || 'Salinas';
+      const clinicName = sanitizeText(body.clinicName, 120) || 'Clínica Credenciada CIMES';
+      const clinicAddress = sanitizeText(body.clinicAddress, 160);
+      const clinicHours = sanitizeText(body.clinicHours, 40) || '07:00 às 18:00';
+      const currentDate =
+        typeof body.currentDate === 'string' && ISO_DATE_RE.test(body.currentDate)
+          ? body.currentDate
+          : '';
+      const currentTime =
+        typeof body.currentTime === 'string' && HHMM_RE.test(body.currentTime)
+          ? body.currentTime
+          : '08:00';
+      const daysRemainingSla = Number.isFinite(Number(body.daysRemainingSla))
+        ? Math.max(0, Math.round(Number(body.daysRemainingSla)))
+        : 15;
+      const absenceRiskLevel = ['ALTO', 'MODERADO', 'BAIXO'].includes(String(body.absenceRiskLevel))
+        ? String(body.absenceRiskLevel)
+        : 'MODERADO';
+      const detectedPatterns: string[] = Array.isArray(body.detectedPatterns)
+        ? body.detectedPatterns
+            .map((p: unknown) => sanitizeText(p, 140))
+            .filter(Boolean)
+            .slice(0, 8)
+        : [];
+      const magicLink = sanitizeText(body.magicLink, 400);
+
+      interface RawCandidateSlot {
+        date?: unknown;
+        time?: unknown;
+        dayLabel?: unknown;
+        periodLabel?: unknown;
+        clinicOccupancyCount?: unknown;
+      }
+
+      const rawSlots: RawCandidateSlot[] = Array.isArray(body.candidateSlots)
+        ? body.candidateSlots
+        : [];
+
+      const candidateSlots = rawSlots
+        .map((s) => ({
+          date: typeof s?.date === 'string' && ISO_DATE_RE.test(s.date) ? s.date : '',
+          time: typeof s?.time === 'string' && HHMM_RE.test(s.time) ? s.time : '',
+          dayLabel: sanitizeText(s?.dayLabel, 40),
+          periodLabel: sanitizeText(s?.periodLabel, 20),
+          clinicOccupancyCount: Number.isFinite(Number(s?.clinicOccupancyCount))
+            ? Math.max(0, Math.round(Number(s?.clinicOccupancyCount)))
+            : 0,
+        }))
+        .filter((s) => Boolean(s.date && s.time))
+        .slice(0, 6);
+
+      if (!protocolId || !firstName || candidateSlots.length === 0) {
+        return res.status(400).json({
+          error:
+            'Parâmetros obrigatórios ausentes: informe protocolId, firstName e ao menos um horário disponível na janela da clínica.',
+        });
+      }
+
+      const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+      if (!geminiKey) {
+        return res.status(503).json({
+          error:
+            'GEMINI_API_KEY não configurada no servidor para geração do Lembrete Inteligente via IA.',
+        });
+      }
+
+      const ai = new GoogleGenAI({
+        apiKey: geminiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const slotsSummary = candidateSlots
+        .map(
+          (s, idx) =>
+            `${idx + 1}. Data ${s.date} (${s.dayLabel || s.date}) às ${s.time} (${s.periodLabel || 'Horário Comercial'}) — ocupação atual da clínica neste dia: ${s.clinicOccupancyCount} paciente(s)`
+        )
+        .join('\n');
+
+      const patternsSummary =
+        detectedPatterns.length > 0
+          ? detectedPatterns.map((p) => `- ${p}`).join('\n')
+          : '- Sem faltas anteriores registradas; lembrete preventivo padrão.';
+
+      const userPrompt = [
+        `Analise o risco de ausência do paciente e gere um Lembrete Inteligente para WhatsApp (Consórcio CIMES — Salinas/MG).`,
+        ``,
+        `DADOS MINIMIZADOS (LGPD / ZERO CID):`,
+        `- Primeiro nome do paciente: ${firstName}`,
+        `- Protocolo: ${protocolId}`,
+        `- Município de residência: ${municipio}/MG`,
+        `- Unidade de atendimento: ${clinicName}${clinicAddress ? ` (${clinicAddress})` : ''}`,
+        `- Janela de funcionamento da clínica: ${clinicHours}`,
+        `- Agendamento atual: ${currentDate || 'não definido'} às ${currentTime}`,
+        `- Prazo restante da oferta SUS (SLA): ${daysRemainingSla} dia(s)`,
+        `- Nível de risco de ausência calculado: ${absenceRiskLevel}`,
+        ``,
+        `PADRÕES DE AUSÊNCIA / ABSENTEÍSMO IDENTIFICADOS:`,
+        patternsSummary,
+        ``,
+        `HORÁRIOS VERIFICADOS E LIVRES DENTRO DA JANELA DA CLÍNICA (ESCOLHA EXATAMENTE UM):`,
+        slotsSummary,
+        ``,
+        `LINK MÁGICO DE CONFIRMAÇÃO / REAGENDAMENTO:`,
+        magicLink || '(portal do beneficiário SUS CIMES)',
+        ``,
+        `REGRAS OBRIGATÓRIAS:`,
+        `1. Escolha EXATAMENTE uma combinação (suggestedDate no formato YYYY-MM-DD e suggestedTime no formato HH:mm) da lista de horários verificados acima, priorizando compatibilidade com transporte municipal/TFD e menor ocupação.`,
+        `2. Em absenceAnalysis (máx. 2 frases curtas em português), resuma os sinais de risco de ausência detectados.`,
+        `3. Em slotRationale (máx. 2 frases curtas), explique por que a data/hora sugerida dentro da janela ${clinicHours} reduz a chance de falta.`,
+        `4. Em whatsappMessage, escreva uma mensagem acolhedora, clara e objetiva em português brasileiro para o paciente ${firstName}, citando o protocolo ${protocolId}, o agendamento atual, oferecendo a opção de reagendamento sugerida (formatada em DD/MM/AAAA às HH:mm) caso tenha dificuldade com o horário ou transporte TFD, e incluindo o link mágico acima.`,
+        `5. POLÍTICA ZERO CID ESTRITA: NUNCA mencione CID, CID-10, câncer, neoplasia, tumor, carcinoma, oncologia, diagnóstico, CNS, CPF ou sobrenome completo. Use apenas "atendimento especializado pelo SUS".`,
+      ].join('\n');
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: userPrompt,
+        config: {
+          systemInstruction:
+            'Você é um especialista em regulação humanizada do SUS (Consórcio Intermunicipal de Saúde CIMES — Minas Gerais). Cumpra rigorosamente a LGPD e a Política Zero CID: nunca mencione doenças, diagnósticos, CID-10, CNS ou CPF. Retorne exclusivamente JSON válido conforme o schema.',
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.LOW,
+          },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              absenceAnalysis: {
+                type: Type.STRING,
+                description:
+                  'Resumo conciso (1-2 frases) dos padrões de risco de ausência identificados.',
+              },
+              suggestedDate: {
+                type: Type.STRING,
+                description: 'Data sugerida no formato YYYY-MM-DD pertencente à lista fornecida.',
+              },
+              suggestedTime: {
+                type: Type.STRING,
+                description: 'Horário sugerido no formato HH:mm pertencente à lista fornecida.',
+              },
+              slotRationale: {
+                type: Type.STRING,
+                description:
+                  'Justificativa breve (1-2 frases) do porquê este horário dentro da janela da clínica reduz o risco de ausência.',
+              },
+              whatsappMessage: {
+                type: Type.STRING,
+                description:
+                  'Mensagem pronta para WhatsApp ao paciente, acolhedora, Zero CID, contendo a sugestão de reagendamento e o link mágico.',
+              },
+            },
+            required: [
+              'absenceAnalysis',
+              'suggestedDate',
+              'suggestedTime',
+              'slotRationale',
+              'whatsappMessage',
+            ],
+          },
+        },
+      });
+
+      const rawText = (response.text || '').trim();
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return res.status(502).json({
+          error: 'A resposta da IA não veio em JSON válido. Tente gerar novamente.',
+        });
+      }
+
+      const rawDate = sanitizeText(parsed.suggestedDate, 10);
+      const rawTime = sanitizeText(parsed.suggestedTime, 5);
+      const matchedSlot =
+        candidateSlots.find((s) => s.date === rawDate && s.time === rawTime) ||
+        candidateSlots.find((s) => s.date === rawDate) ||
+        candidateSlots[0];
+
+      const forbiddenCidRe =
+        /\bCID(?:-?10)?\b|C[aâ]ncer|Neoplasia|Carcinoma|Tumor|Oncologia|\bC\d{2}\b/gi;
+
+      let cleanWhatsappMessage = String(parsed.whatsappMessage || '').trim();
+      if (forbiddenCidRe.test(cleanWhatsappMessage)) {
+        cleanWhatsappMessage = cleanWhatsappMessage.replace(
+          forbiddenCidRe,
+          'atendimento especializado SUS'
+        );
+      }
+      if (!cleanWhatsappMessage) {
+        return res.status(502).json({
+          error: 'A IA retornou uma mensagem vazia. Tente novamente.',
+        });
+      }
+
+      const cleanAnalysis = sanitizeText(parsed.absenceAnalysis, 420).replace(
+        forbiddenCidRe,
+        'atendimento especializado SUS'
+      );
+      const cleanRationale = sanitizeText(parsed.slotRationale, 420).replace(
+        forbiddenCidRe,
+        'atendimento especializado SUS'
+      );
+
+      return res.json({
+        ok: true,
+        result: {
+          absenceAnalysis:
+            cleanAnalysis ||
+            'Padrão de ausência avaliado com base no histórico de confirmações e logística municipal.',
+          suggestedDate: matchedSlot.date,
+          suggestedTime: matchedSlot.time,
+          slotRationale:
+            cleanRationale ||
+            `Horário livre dentro da janela de atendimento da clínica (${clinicHours}) e dentro do prazo da oferta.`,
+          whatsappMessage: cleanWhatsappMessage,
+        },
+      });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Erro ao gerar Lembrete Inteligente via IA.';
+      if (/429|quota|RESOURCE_EXHAUSTED/i.test(msg)) {
+        return res.status(429).json({
+          error: 'Limite de requisições da IA atingido temporariamente. Aguarde alguns instantes e tente novamente.',
+        });
+      }
+      if (/403|PERMISSION_DENIED|API key/i.test(msg)) {
+        return res.status(403).json({
+          error: 'Chave da API Gemini sem permissão ou inválida no servidor.',
+        });
       }
       return res.status(500).json({ error: msg });
     }
