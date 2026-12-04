@@ -8,6 +8,7 @@ import {
   FileCheck2,
   FileSignature,
   Landmark,
+  LogOut,
   Mail,
   Network,
   Search,
@@ -48,6 +49,14 @@ import {
   submitClinicPortalResponse,
   submitPatientPortalResponse,
 } from './services/portalSyncService';
+import {
+  fetchAuthStatus,
+  logoutOperator,
+  OperatorSessionUser,
+  ROLE_ALLOWED_TABS,
+  ROLE_LABELS,
+} from './services/authSessionService';
+import { OperatorAuthGate } from './components/auth/OperatorAuthGate';
 import { createInitialState, DEFAULT_REMINDER_CONFIG, STORAGE_KEY } from './data/initialState';
 import {
   analyzePatientAbsenceAndClinicSlots,
@@ -143,39 +152,15 @@ import {
 } from './components/modals/SystemModals';
 
 function loadInitialState(): CimesState {
-  const fallback = createInitialState();
+  // LGPD Zero-PII-in-Browser-Storage: purge any legacy patient cache from localStorage
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && Array.isArray(parsed.prestadores)) {
-        const merged: CimesState = {
-          ociCatalog:
-            Array.isArray(parsed.ociCatalog) && parsed.ociCatalog.length > 0
-              ? parsed.ociCatalog
-              : fallback.ociCatalog,
-          prestadores: hydrateMissingContractExpiryDates(parsed.prestadores, fallback.prestadores),
-          filaMunicipal: Array.isArray(parsed.filaMunicipal) ? parsed.filaMunicipal : [],
-          jornadas: Array.isArray(parsed.jornadas)
-            ? recalculateSLAForJourneys(parsed.jornadas).map(normalizeJourneyCommunication)
-            : [],
-          auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
-          reminderConfig: {
-            ...DEFAULT_REMINDER_CONFIG,
-            ...(parsed.reminderConfig || {}),
-          },
-          lgpdLastReviewDateIso:
-            typeof parsed.lgpdLastReviewDateIso === 'string' &&
-            /^\d{4}-\d{2}-\d{2}$/.test(parsed.lgpdLastReviewDateIso)
-              ? parsed.lgpdLastReviewDateIso
-              : fallback.lgpdLastReviewDateIso,
-        };
-        return merged;
-      }
+    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+      localStorage.removeItem(STORAGE_KEY);
     }
   } catch {
-    // ignore corrupted local storage
+    // ignore storage access errors
   }
+  const fallback = createInitialState();
   return {
     ...fallback,
     jornadas: recalculateSLAForJourneys(fallback.jornadas).map(normalizeJourneyCommunication),
@@ -196,8 +181,15 @@ export function App() {
   const [hasUnsyncedChanges, setHasUnsyncedChanges] = useState(false);
   const [confirmAction, setConfirmAction] = useState<WorkspaceConfirmAction | null>(null);
   const [cloudStatusText, setCloudStatusText] = useState(
-    'Modo local ativo · Conecte sua conta Google em Planilha & Drive para sincronizar com confirmação.'
+    'Modo local seguro (custo zero) · Conecte sua conta Google em Planilha & Drive para sincronizar com confirmação.'
   );
+
+  // Zero-Cost Server-Side Operator Auth & RBAC State (Bearer token held strictly in memory)
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authBootstrapRequired, setAuthBootstrapRequired] = useState(false);
+  const [authEnvPasscodeActive, setAuthEnvPasscodeActive] = useState(false);
+  const [authBackendUnavailable, setAuthBackendUnavailable] = useState(false);
+  const [operatorSession, setOperatorSession] = useState<OperatorSessionUser | null>(null);
 
   // Navigation & External Lock State
   const [persona, setPersona] = useState<PersonaType>('operador');
@@ -279,9 +271,12 @@ export function App() {
       currentAuditActorRef.current = 'Portal de Edital (Proponente)';
     } else {
       currentAuditActorRef.current =
-        workspaceUser?.displayName || workspaceUser?.email || 'Operador Central CIMES';
+        operatorSession?.displayName ||
+        workspaceUser?.displayName ||
+        workspaceUser?.email ||
+        'Operador Central CIMES';
     }
-  }, [persona, workspaceUser]);
+  }, [persona, workspaceUser, operatorSession]);
 
   const [patientPortalView, setPatientPortalView] = useState<PatientPortalView | null>(null);
   const [patientPortalLoading, setPatientPortalLoading] = useState(false);
@@ -432,11 +427,6 @@ export function App() {
             );
           });
           if (serverHadNewerResponse) {
-            try {
-              localStorage.setItem(STORAGE_KEY, JSON.stringify(normalizedMerged));
-            } catch {
-              // ignore quota error
-            }
             setState(normalizedMerged);
           }
         }
@@ -478,11 +468,6 @@ export function App() {
             : updatedRaw.auditLogs,
         };
         committedSnapshot = withSla;
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(withSla));
-        } catch {
-          // ignore quota error
-        }
         try {
           syncChannelRef.current?.postMessage({ type: 'STATE_UPDATE', state: withSla });
         } catch {
@@ -1062,53 +1047,26 @@ export function App() {
       void loadExternalPatientView(cleanProtocol, true);
     }
 
-    // Operator Central syncs full consortium state with Express server (when running)
+    // Check zero-cost server-side operator authentication status on boot
     if (detectedExternalMode === null && !staticHostDetectedRef.current) {
-      void fetchServerState().then((remote) => {
-        if (!remote || !remote.state || !Array.isArray(remote.state.jornadas)) {
+      void fetchAuthStatus().then((status) => {
+        if (status.backendUnavailable) {
           staticHostDetectedRef.current = true;
+          setAuthBackendUnavailable(true);
+          setAuthChecked(true);
           return;
         }
-        serverVersionRef.current = remote.version;
-        const local = stateRef.current;
-
-        const remoteIds = new Set(remote.state.jornadas.map((j) => normalizeProtocolId(j.id)));
-        const localOnlyJornadas = local.jornadas.filter(
-          (j) => !remoteIds.has(normalizeProtocolId(j.id))
-        );
-        const remoteCnes = new Set(remote.state.prestadores.map((p) => normalizeCnes7(p.cnes)));
-        const localOnlyPrest = local.prestadores.filter(
-          (p) => !remoteCnes.has(normalizeCnes7(p.cnes))
-        );
-
-        const mergedInitial: CimesState = {
-          ...remote.state,
-          prestadores: [...remote.state.prestadores, ...localOnlyPrest],
-          jornadas: recalculateSLAForJourneys([
-            ...remote.state.jornadas,
-            ...localOnlyJornadas,
-          ]).map(normalizeJourneyCommunication),
-          reminderConfig: {
-            ...DEFAULT_REMINDER_CONFIG,
-            ...(remote.state.reminderConfig || {}),
-          },
-        };
-
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(mergedInitial));
-        } catch {
-          // ignore quota error
+        setAuthBootstrapRequired(Boolean(status.bootstrapRequired));
+        setAuthEnvPasscodeActive(Boolean(status.envPasscodeActive));
+        if (status.authenticated && status.user) {
+          setOperatorSession(status.user);
+        } else {
+          setOperatorSession(null);
         }
-        setState(mergedInitial);
-
-        if (localOnlyJornadas.length > 0 || localOnlyPrest.length > 0 || remote.version <= 1) {
-          void pushServerState(mergedInitial, remote.version).then((pushed) => {
-            if (pushed && pushed.ok) {
-              serverVersionRef.current = pushed.version;
-            }
-          });
-        }
+        setAuthChecked(true);
       });
+    } else {
+      setAuthChecked(true);
     }
 
     // Optional Apps Script pull (works on static GitHub Pages & Cloud Run when configured)
@@ -1130,11 +1088,6 @@ export function App() {
                   normalizeJourneyCommunication
                 ),
               };
-              try {
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-              } catch {
-                // ignore
-              }
               return merged;
             });
             setCloudStatusText(
@@ -1177,19 +1130,6 @@ export function App() {
       setState(nextNormalized);
     };
 
-    // Real-time bidirectional sync across ALL browser tabs (Central CIMES <-> Patient <-> Clinic)
-    const onStorageSync = (e: StorageEvent) => {
-      if (e.key === STORAGE_KEY && e.newValue) {
-        try {
-          const parsed = JSON.parse(e.newValue) as CimesState;
-          applyCrossTabState(parsed);
-        } catch {
-          // ignore malformed storage event
-        }
-      }
-    };
-    window.addEventListener('storage', onStorageSync);
-
     let bc: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== 'undefined') {
       try {
@@ -1208,13 +1148,40 @@ export function App() {
     return () => {
       unsubscribeAuth();
       window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
-      window.removeEventListener('storage', onStorageSync);
       if (bc) {
         bc.close();
         syncChannelRef.current = null;
       }
     };
   }, [loadExternalClinicView, loadExternalPatientView, notifyIncomingPortalDiffs]);
+
+  // Hydrate full consortium state from Express server ONLY after operator authenticates
+  useEffect(() => {
+    if (lockedExternalMode !== null || staticHostDetectedRef.current || !operatorSession) {
+      return;
+    }
+    const allowedTabs = ROLE_ALLOWED_TABS[operatorSession.role];
+    if (!allowedTabs.includes(activeTab)) {
+      setActiveTab(allowedTabs[0]);
+    }
+    void fetchServerState().then((remote) => {
+      if (!remote || !remote.state || !Array.isArray(remote.state.jornadas)) {
+        return;
+      }
+      serverVersionRef.current = remote.version;
+      const defaultPrestadores = createInitialState().prestadores;
+      const mergedInitial: CimesState = {
+        ...remote.state,
+        prestadores: hydrateMissingContractExpiryDates(remote.state.prestadores, defaultPrestadores),
+        jornadas: recalculateSLAForJourneys(remote.state.jornadas).map(normalizeJourneyCommunication),
+        reminderConfig: {
+          ...DEFAULT_REMINDER_CONFIG,
+          ...(remote.state.reminderConfig || {}),
+        },
+      };
+      setState(mergedInitial);
+    });
+  }, [lockedExternalMode, operatorSession]);
 
   // Continuous Cross-Device Live Polling (Central CIMES <-> Patient Phone <-> Clinic Portal)
   useEffect(() => {
@@ -1257,11 +1224,6 @@ export function App() {
                 ),
               };
               notifyIncomingPortalDiffs(prevState, nextNormalized);
-              try {
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(nextNormalized));
-              } catch {
-                // ignore
-              }
               setState(nextNormalized);
             })
             .catch(() => {
@@ -1269,6 +1231,8 @@ export function App() {
             });
           return;
         }
+
+        if (!operatorSession) return;
 
         void fetchServerState(serverVersionRef.current).then((remote) => {
           if (!remote) return;
@@ -1295,12 +1259,6 @@ export function App() {
           };
 
           notifyIncomingPortalDiffs(prevState, nextNormalized);
-
-          try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(nextNormalized));
-          } catch {
-            // ignore quota error
-          }
           setState(nextNormalized);
         });
       }, 2500);
@@ -1311,6 +1269,7 @@ export function App() {
     lockedExternalMode,
     activePatientProtocol,
     lockedClinicCnes,
+    operatorSession,
     loadExternalPatientView,
     loadExternalClinicView,
     notifyIncomingPortalDiffs,
@@ -3907,6 +3866,31 @@ export function App() {
           {/* Right Primary Action */}
           {!lockedExternalMode ? (
             <div className="flex items-center gap-2 shrink-0">
+              {operatorSession && (
+                <div className="hidden sm:flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-navy-800 border border-navy-700 text-[11px]">
+                  <span className="font-semibold text-white truncate max-w-[140px]">
+                    {operatorSession.displayName}
+                  </span>
+                  <span className="text-sky-300 font-mono text-[10px]">
+                    {ROLE_LABELS[operatorSession.role].split(' ')[0]}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await logoutOperator();
+                      setOperatorSession(null);
+                      serverVersionRef.current = 0;
+                      setState(loadInitialState());
+                      notify('Sessão de operador encerrada com segurança.', 'info');
+                    }}
+                    title="Encerrar sessão do operador"
+                    className="ml-1 text-slate-300 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span className="sr-only">Sair</span>
+                  </button>
+                </div>
+              )}
               <button
                 onClick={requestSyncWorkspaceSheets}
                 className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
@@ -3956,7 +3940,27 @@ export function App() {
       {/* =================================================================== */}
       {/* PORTAL 1: OPERADOR CENTRAL CIMES                                    */}
       {/* =================================================================== */}
-      {persona === 'operador' && !lockedExternalMode && (
+      {persona === 'operador' && !lockedExternalMode && !authBackendUnavailable && !operatorSession && (
+        authChecked ? (
+          <OperatorAuthGate
+            bootstrapRequired={authBootstrapRequired}
+            envPasscodeActive={authEnvPasscodeActive}
+            onAuthenticated={(user) => {
+              setOperatorSession(user);
+              setAuthBootstrapRequired(false);
+              notify(`Bem-vindo(a), ${user.displayName} (${ROLE_LABELS[user.role]}).`, 'success');
+            }}
+          />
+        ) : (
+          <div className="flex-1 flex items-center justify-center p-10 text-xs text-slate-500">
+            Verificando segurança da sessão CIMES...
+          </div>
+        )
+      )}
+
+      {persona === 'operador' &&
+        !lockedExternalMode &&
+        (authBackendUnavailable || Boolean(operatorSession)) && (
         <div className="flex-1 max-w-[1600px] w-full mx-auto px-4 py-5 flex flex-col lg:flex-row gap-6">
           {/* Sidebar Navigation */}
           <aside className="w-full lg:w-64 shrink-0 space-y-4">
@@ -4006,7 +4010,12 @@ export function App() {
                 <div className="px-3 py-1 text-[11px] font-semibold text-slate-500">
                   Operação Diária · Fluxo OCI
                 </div>
-                {dailyNavItems.map((item) => {
+                {dailyNavItems
+                  .filter(
+                    (item) =>
+                      !operatorSession || ROLE_ALLOWED_TABS[operatorSession.role].includes(item.id)
+                  )
+                  .map((item) => {
                   const isActive = activeTab === item.id;
                   return (
                     <button
@@ -4048,7 +4057,12 @@ export function App() {
                 <div className="px-3 py-1 text-[11px] font-semibold text-slate-500">
                   Gestão da Rede & Backoffice
                 </div>
-                {backofficeNavItems.map((item) => {
+                {backofficeNavItems
+                  .filter(
+                    (item) =>
+                      !operatorSession || ROLE_ALLOWED_TABS[operatorSession.role].includes(item.id)
+                  )
+                  .map((item) => {
                   const isActive = activeTab === item.id;
                   return (
                     <button
@@ -4251,8 +4265,12 @@ export function App() {
                 taxaAdm={taxaAdm}
                 workspaceMeta={workspaceMeta}
                 operatorName={
-                  workspaceUser?.displayName || workspaceUser?.email || 'Operador Central CIMES'
+                  operatorSession?.displayName ||
+                  workspaceUser?.displayName ||
+                  workspaceUser?.email ||
+                  'Operador Central CIMES'
                 }
+                operatorRole={operatorSession?.role}
                 onOpenCloudModal={() => setCloudModalOpen(true)}
                 onExportDbStrategy={() => {
                   const res = exportDatabaseLgpdArchitecturePDF();

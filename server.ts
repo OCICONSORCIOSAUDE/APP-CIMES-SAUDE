@@ -14,6 +14,7 @@ import type {
   PrestadorCNES,
   SchedulingMessage,
 } from './src/types/cimes.ts';
+import { registerAuthRoutes, requireOperatorAuth } from './serverAuth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -275,9 +276,16 @@ async function startServer() {
   app.use(express.json({ limit: '2mb' }));
 
   // =========================================================================
+  // ZERO-COST SERVER-SIDE AUTH & RBAC (/api/auth/*)
+  // =========================================================================
+  registerAuthRoutes(app, (evento, detalhe) => {
+    commitRuntimeMutation((prev) => prev, { evento, detalhe });
+  });
+
+  // =========================================================================
   // CROSS-DEVICE SYNC & PORTAL API (Central CIMES <-> Patient Phone <-> Clinic)
   // =========================================================================
-  app.get('/api/sync/state', (req: Request, res: Response) => {
+  app.get('/api/sync/state', requireOperatorAuth, (req: Request, res: Response) => {
     const sinceParam = Number(req.query.sinceVersion || 0);
     if (Number.isFinite(sinceParam) && sinceParam > 0 && sinceParam === runtimeStore.version) {
       return res.json({
@@ -294,7 +302,7 @@ async function startServer() {
     });
   });
 
-  app.put('/api/sync/state', (req: Request, res: Response) => {
+  app.put('/api/sync/state', requireOperatorAuth, (req: Request, res: Response) => {
     const incoming = req.body?.state as CimesState | undefined;
     if (
       !incoming ||
@@ -927,7 +935,7 @@ async function startServer() {
   });
 
   // 2. Server-side Geocoding proxy (avoids browser CORS issues with Maps Web Services)
-  app.post('/api/maps/geocode', async (req: Request, res: Response) => {
+  app.post('/api/maps/geocode', requireOperatorAuth, async (req: Request, res: Response) => {
     try {
       const rawAddress = typeof req.body?.address === 'string' ? req.body.address.trim() : '';
       if (!rawAddress || rawAddress.length > 240) {
@@ -992,7 +1000,7 @@ async function startServer() {
   });
 
   // 3. Server-side Google Maps Grounding with gemini-4-hydrogen
-  app.post('/api/maps/grounding', async (req: Request, res: Response) => {
+  app.post('/api/maps/grounding', requireOperatorAuth, async (req: Request, res: Response) => {
     try {
       const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
       const municipio =
@@ -1099,7 +1107,7 @@ async function startServer() {
   });
 
   // 4. Server-side AI Smart Patient Reminder (Zero CID / LGPD Minimized) using gemini-4-hydrogen
-  app.post('/api/ai/smart-patient-reminder', async (req: Request, res: Response) => {
+  app.post('/api/ai/smart-patient-reminder', requireOperatorAuth, async (req: Request, res: Response) => {
     try {
       const body = req.body || {};
       const protocolId = normalizeProtocolServer(body.protocolId);
@@ -1350,7 +1358,7 @@ async function startServer() {
    * for a patient journey based on occupancy/free slots, average report delivery time,
    * and geographic proximity (strictly LGPD-minimized, Zero CID).
    */
-  app.post('/api/ai/cnes-allocation', async (req: Request, res: Response) => {
+  app.post('/api/ai/cnes-allocation', requireOperatorAuth, async (req: Request, res: Response) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       const rawTarget = (body.target || {}) as Record<string, unknown>;

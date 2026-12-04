@@ -1,4 +1,5 @@
 import { CimesState, JornadaOCI, PatientPortalView, PrestadorCNES, PrestadorUpdatePayload } from '../types/cimes';
+import { getAuthHeaders } from './authSessionService';
 
 export function normalizeProtocolId(raw: string | null | undefined): string {
   const cleaned = String(raw || '')
@@ -58,7 +59,7 @@ export async function fetchServerState(sinceVersion?: number): Promise<ServerSta
     const res = await fetch(`/api/sync/state${query}`, {
       method: 'GET',
       cache: 'no-store',
-      headers: { Accept: 'application/json' },
+      headers: getAuthHeaders({ Accept: 'application/json' }),
     });
     if (!res.ok || !isJsonResponse(res)) return null;
     return (await res.json()) as ServerStateSyncResponse;
@@ -74,7 +75,7 @@ export async function pushServerState(
   try {
     const res = await fetch('/api/sync/state', {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: getAuthHeaders({ 'Content-Type': 'application/json', Accept: 'application/json' }),
       body: JSON.stringify({ state, baseVersion }),
     });
     if (!res.ok || !isJsonResponse(res)) return null;

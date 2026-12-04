@@ -110,11 +110,17 @@ function verifyApacModulo11(apac13: string): boolean {
 
 export async function runFullAppAuditSuite(
   state: CimesState,
-  options?: { apiBaseUrl?: string; taxaAdm?: number }
+  options?: { apiBaseUrl?: string; taxaAdm?: number; authToken?: string }
 ): Promise<FullAppAuditReport> {
   const startedAt = Date.now();
   const taxaAdm = options?.taxaAdm ?? 8;
   const apiBase = options?.apiBaseUrl ?? '';
+  const authToken = options?.authToken?.trim() || '';
+  const buildHeaders = (extra?: Record<string, string>): Record<string, string> => {
+    const h: Record<string, string> = { ...(extra || {}) };
+    if (authToken) h.Authorization = `Bearer ${authToken}`;
+    return h;
+  };
   const suites: AuditSuiteResult[] = [];
 
   /* ------------------------------------------------------------------------ */
@@ -768,10 +774,10 @@ export async function runFullAppAuditSuite(
     try {
       const aiRes = await fetch(`${apiBase}/api/ai/smart-patient-reminder`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ protocolId: '', firstName: '', candidateSlots: [] }),
       });
-      aiRouteValidationOk = aiRes.status === 400;
+      aiRouteValidationOk = authToken ? aiRes.status === 400 : aiRes.status === 401;
       aiRouteDetail = `endpoint /api/ai/smart-patient-reminder HTTP ${aiRes.status}`;
     } catch (err) {
       aiRouteDetail = `erro rota IA: ${(err as Error).message}`;
@@ -899,6 +905,70 @@ export async function runFullAppAuditSuite(
       passed: lgpdReviewOk,
       detail: `105d -> ATRASADO_90D (+15d, alerta disparado) · 80d -> PROXIMO_VENCIMENTO · Renovado hoje -> EM_DIA (90d restantes) · Fallback auditLogs OK`,
     });
+
+    // S5-11: Autenticação Custo Zero no Servidor (HTTP 401 Fail-Closed) & Zero PII de Pacientes em localStorage
+    let serverAuthGuardOk = false;
+    let authStatusCode = 0;
+    let unauthCodes = '';
+    let localStoragePatientPiiLeak = false;
+    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i) || '';
+          const v = localStorage.getItem(k) || '';
+          if (
+            k.includes('CIMES_CONECTA_360_STATE') ||
+            /\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/.test(v) ||
+            (state.jornadas[0]?.cns && v.includes(state.jornadas[0].cns))
+          ) {
+            localStoragePatientPiiLeak = true;
+          }
+        }
+      } catch {
+        // ignore restricted storage
+      }
+    }
+
+    try {
+      const [statusRes, syncGetRes, syncPutRes, aiAllocRes, aiRemRes] = await Promise.all([
+        fetch(`${apiBase}/api/auth/status`),
+        fetch(`${apiBase}/api/sync/state`),
+        fetch(`${apiBase}/api/sync/state`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: {} }),
+        }),
+        fetch(`${apiBase}/api/ai/cnes-allocation`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+        fetch(`${apiBase}/api/ai/smart-patient-reminder`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+      ]);
+      authStatusCode = statusRes.status;
+      unauthCodes = `syncGET=${syncGetRes.status} syncPUT=${syncPutRes.status} aiCNES=${aiAllocRes.status} aiLembrete=${aiRemRes.status}`;
+      serverAuthGuardOk =
+        statusRes.ok &&
+        syncGetRes.status === 401 &&
+        syncPutRes.status === 401 &&
+        aiAllocRes.status === 401 &&
+        aiRemRes.status === 401;
+    } catch {
+      serverAuthGuardOk = false;
+      unauthCodes = 'unreachable';
+    }
+
+    s5Tests.push({
+      id: 'S5-11',
+      suiteId: 'lgpd_portais',
+      label: 'Autenticação Custo Zero no Servidor (401 Fail-Closed) & Zero PII em localStorage',
+      passed: serverAuthGuardOk && !localStoragePatientPiiLeak,
+      detail: `/api/auth/status=HTTP ${authStatusCode} · Bloqueio sem token: ${unauthCodes} · Zero CPF/CNS em localStorage: ${!localStoragePatientPiiLeak ? 'OK' : 'FALHA'}`,
+    });
   }
   suites.push({
     id: 'lgpd_portais',
@@ -1011,22 +1081,23 @@ export async function runFullAppAuditSuite(
       const [geoRes, grdRes] = await Promise.all([
         fetch(`${apiBase}/api/maps/geocode`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: buildHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ address: '' }),
         }),
         fetch(`${apiBase}/api/maps/grounding`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: buildHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ query: '' }),
         }),
       ]);
-      const validationOk = geoRes.status === 400 && grdRes.status === 400;
+      const expectedCode = authToken ? 400 : 401;
+      const validationOk = geoRes.status === expectedCode && grdRes.status === expectedCode;
       s6Tests.push({
         id: 'S6-06',
         suiteId: 'sync_infra',
-        label: 'Validação de Entrada Server-Side (/api/maps/geocode & /grounding)',
+        label: 'Validação & Proteção Server-Side (/api/maps/geocode & /grounding)',
         passed: validationOk,
-        detail: `Rejeição de payloads vazios: geocode HTTP ${geoRes.status} · grounding HTTP ${grdRes.status}`,
+        detail: `Resposta esperada (HTTP ${expectedCode}): geocode HTTP ${geoRes.status} · grounding HTTP ${grdRes.status}`,
       });
     } catch (err) {
       s6Tests.push({
@@ -1355,13 +1426,12 @@ export async function runFullAppAuditSuite(
     let endpointValidationOk = true;
     let endpointStatusLabel = 'offline-skip';
     try {
-      const apiBase = options?.apiBaseUrl ?? '';
       const badRes = await fetch(`${apiBase}/api/ai/cnes-allocation`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({}),
       });
-      endpointValidationOk = badRes.status === 400;
+      endpointValidationOk = authToken ? badRes.status === 400 : badRes.status === 401;
       endpointStatusLabel = `HTTP ${badRes.status}`;
     } catch {
       endpointValidationOk = false;
@@ -1415,199 +1485,274 @@ export async function runFullAppAuditSuite(
     let snapshotBefore: CimesState | null = null;
 
     try {
-      // Capture current server state to restore cleanly after tests
-      const snapRes = await fetch(`${base}/api/sync/state`);
-      if (snapRes.ok) {
-        const snapJson = (await snapRes.json()) as { state?: CimesState };
-        snapshotBefore = snapJson.state || null;
+      if (!authToken) {
+        // Unauthenticated run: verify /api/sync/state is fail-closed (401) while Zero-CID Patient & Scoped Clinic portals remain operational
+        const existingProtocol = state.jornadas[0]?.id || 'OCI-904112';
+        const [syncDenyRes, patLiveRes, clinicLiveRes] = await Promise.all([
+          fetch(`${base}/api/sync/state`),
+          fetch(`${base}/api/portal/paciente/${encodeURIComponent(`${existingProtocol.toLowerCase()}.`)}`),
+          fetch(`${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}`),
+        ]);
+        const patJson = (await patLiveRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          portalView?: Record<string, unknown>;
+        };
+        const clinicJson = (await clinicLiveRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          jornadas?: JornadaOCI[];
+        };
+        const rawPat = JSON.stringify(patJson.portalView || {});
+        const patZeroLeak =
+          !rawPat.includes(state.jornadas[0]?.cns || '__NONE__') &&
+          !rawPat.includes(state.jornadas[0]?.cpf || '__NONE__');
+        const clinicScopedOk = (clinicJson.jornadas || []).every(
+          (j) => normalizeCnes7(j.cnes) === targetCnes
+        );
+
+        s8Tests.push({
+          id: 'S8-01',
+          suiteId: 'multi_dispositivo_sync',
+          label: 'Descoberta de Protocolo no Celular do Paciente (Zero CID / LGPD)',
+          passed: patLiveRes.ok && Boolean(patJson.ok) && patZeroLeak,
+          detail: `Protocolo ${existingProtocol} localizado com normalização · Zero CNS/CPF/CID exposto`,
+        });
+        s8Tests.push({
+          id: 'S8-02',
+          suiteId: 'multi_dispositivo_sync',
+          label: 'Proteção Autenticada da Central (/api/sync/state exige Bearer Token)',
+          passed: syncDenyRes.status === 401,
+          detail: `Acesso anônimo à Central CIMES bloqueado corretamente (HTTP ${syncDenyRes.status})`,
+        });
+        s8Tests.push({
+          id: 'S8-03',
+          suiteId: 'multi_dispositivo_sync',
+          label: 'Isolamento CNES do Portal da Clínica (/api/portal/clinica/:cnes)',
+          passed: clinicLiveRes.ok && Boolean(clinicJson.ok) && clinicScopedOk,
+          detail: `CNES ${targetCnes} isolado com ${clinicJson.jornadas?.length || 0} jornada(s) própria(s)`,
+        });
+        s8Tests.push({
+          id: 'S8-04',
+          suiteId: 'multi_dispositivo_sync',
+          label: 'Merge Anti-Conflito: Bloqueio de Escrita Não Autenticada (PUT /api/sync/state)',
+          passed: (
+            await fetch(`${base}/api/sync/state`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ state }),
+            })
+          ).status === 401,
+          detail: 'Tentativa de sobrescrita anônima rejeitada com HTTP 401',
+        });
+      } else {
+        // Authenticated E2E multi-device sync cycle
+        const snapRes = await fetch(`${base}/api/sync/state`, {
+          headers: buildHeaders({ Accept: 'application/json' }),
+        });
+        if (snapRes.ok) {
+          const snapJson = (await snapRes.json()) as { state?: CimesState };
+          snapshotBefore = snapJson.state || null;
+        }
+
+        const baseStateForSync: CimesState = snapshotBefore || state;
+        const syntheticJourney: JornadaOCI = {
+          id: testProtocolId,
+          paciente: 'JOAO TESTE MULTI DISPOSITIVO',
+          nomeMae: 'MARIA TESTE',
+          cns: '701122334455667',
+          cpf: '111.222.333-44',
+          whatsapp: '38999887766',
+          municipio: 'Salinas',
+          ociCode: '09.01.01.001-8',
+          valorBrutoSnapshot: 600,
+          cnes: targetCnes,
+          dataInicio: new Date().toISOString().slice(0, 10),
+          dataAgendada: '2026-12-15',
+          horaAgendada: '09:00',
+          prazoTotal: 30,
+          diasRestantes: 25,
+          statusClinica: 'PENDENTE',
+          statusConfirmacao: 'PENDENTE',
+          laudoEntregue: false,
+          pago70: false,
+          pago30: false,
+          apacNumero: '',
+          apacStage: 'A_FATURAR',
+          historicoReagendamentos: [],
+        };
+
+        const pushedState: CimesState = {
+          ...baseStateForSync,
+          jornadas: [
+            syntheticJourney,
+            ...baseStateForSync.jornadas.filter((j) => j.id !== testProtocolId),
+          ],
+        };
+
+        const putRes = await fetch(`${base}/api/sync/state`, {
+          method: 'PUT',
+          headers: buildHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ state: pushedState }),
+        });
+
+        // S8-01: Patient phone fetches newly created protocol (including trailing punctuation from WhatsApp!)
+        const patGetRes = await fetch(
+          `${base}/api/portal/paciente/${encodeURIComponent(`${testProtocolId.toLowerCase()}.`)}`
+        );
+        const patGetJson = (await patGetRes.json()) as {
+          ok?: boolean;
+          portalView?: Record<string, unknown>;
+        };
+        const rawPatStr = JSON.stringify(patGetJson.portalView || {});
+        const zeroLeakPatient =
+          !rawPatStr.includes('701122334455667') &&
+          !rawPatStr.includes('111.222.333-44') &&
+          !rawPatStr.includes('09.01.01.001-8');
+
+        s8Tests.push({
+          id: 'S8-01',
+          suiteId: 'multi_dispositivo_sync',
+          label: 'Descoberta de Novo Protocolo no Celular do Paciente (Zero CID / LGPD)',
+          passed:
+            putRes.ok &&
+            patGetRes.ok &&
+            Boolean(patGetJson.ok) &&
+            patGetJson.portalView?.id === testProtocolId &&
+            zeroLeakPatient,
+          detail:
+            patGetRes.ok && zeroLeakPatient
+              ? `Protocolo ${testProtocolId} localizado instantaneamente (com normalização de pontuação) · Zero CNS/CPF/CID exposto`
+              : `Falha ao localizar protocolo externo (HTTP ${patGetRes.status})`,
+        });
+
+        // S8-02: Patient phone confirms and requests reschedule -> Central CIMES polls and recognizes
+        const patConfirmRes = await fetch(
+          `${base}/api/portal/paciente/${encodeURIComponent(testProtocolId)}/respond`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'CONFIRM' }),
+          }
+        );
+        const patReschedRes = await fetch(
+          `${base}/api/portal/paciente/${encodeURIComponent(testProtocolId)}/respond`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'RESCHEDULE',
+              novaData: '2026-12-18',
+              novoPeriodo: 'Tarde (13:30 - 17:00)',
+              motivo: 'Ajuste de transporte TFD municipal',
+            }),
+          }
+        );
+        const centralAfterPat = await fetch(`${base}/api/sync/state`, {
+          headers: buildHeaders({ Accept: 'application/json' }),
+        });
+        const centralPatJson = (await centralAfterPat.json()) as { state?: CimesState };
+        const syncedPatJ = centralPatJson.state?.jornadas.find((j) => j.id === testProtocolId);
+
+        s8Tests.push({
+          id: 'S8-02',
+          suiteId: 'multi_dispositivo_sync',
+          label: 'Resposta do Paciente (Confirmar & Reagendar) Reconhecida na Central CIMES',
+          passed:
+            patConfirmRes.ok &&
+            patReschedRes.ok &&
+            syncedPatJ?.statusConfirmacao === 'REAGENDAMENTO_SOLICITADO' &&
+            Boolean(syncedPatJ?.propostaReagendamento?.includes('2026-12-18')),
+          detail: `Central CIMES reconheceu resposta do celular: ${syncedPatJ?.statusConfirmacao || '-'} (${syncedPatJ?.propostaReagendamento || '-'})`,
+        });
+
+        // S8-03: Clinic phone/PC fetches scoped CNES queue and sends proposal + message -> Central recognizes
+        const clinicGetRes = await fetch(`${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}`);
+        const clinicGetJson = (await clinicGetRes.json()) as {
+          ok?: boolean;
+          jornadas?: JornadaOCI[];
+        };
+        const allScopedToCnes = (clinicGetJson.jornadas || []).every(
+          (j) => normalizeCnes7(j.cnes) === targetCnes
+        );
+
+        const clinicPropRes = await fetch(
+          `${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}/respond`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'PROPOSE_SINGLE',
+              journeyId: testProtocolId,
+              novaData: '2026-12-19',
+              novaHora: '14:30',
+              motivo: 'Encaixe prioritário na agenda da clínica',
+            }),
+          }
+        );
+        const clinicMsgRes = await fetch(
+          `${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}/respond`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'SEND_MESSAGE',
+              journeyId: testProtocolId,
+              message: 'Paciente orientado sobre jejum de 8 horas.',
+            }),
+          }
+        );
+
+        const centralAfterClinic = await fetch(`${base}/api/sync/state`, {
+          headers: buildHeaders({ Accept: 'application/json' }),
+        });
+        const centralClinicJson = (await centralAfterClinic.json()) as { state?: CimesState };
+        const syncedClinicJ = centralClinicJson.state?.jornadas.find((j) => j.id === testProtocolId);
+
+        s8Tests.push({
+          id: 'S8-03',
+          suiteId: 'multi_dispositivo_sync',
+          label: 'Resposta da Clínica (Proposta & Mensagem CNES) Reconhecida na Central CIMES',
+          passed:
+            clinicGetRes.ok &&
+            allScopedToCnes &&
+            clinicPropRes.ok &&
+            clinicMsgRes.ok &&
+            syncedClinicJ?.statusClinica === 'REAGENDAMENTO_SOLICITADO' &&
+            syncedClinicJ?.propostaPendente?.novaData === '2026-12-19' &&
+            (syncedClinicJ?.comunicacaoAgendamento?.length || 0) >= 2,
+          detail: `CNES ${targetCnes} isolado · Central recebeu proposta ${syncedClinicJ?.propostaPendente?.novaData || '-'} ${syncedClinicJ?.propostaPendente?.novaHora || ''} + ${syncedClinicJ?.comunicacaoAgendamento?.length || 0} mensagens`,
+        });
+
+        // S8-04: Conflict-safe merge: stale operator push NEVER overwrites newer patient/clinic phone responses
+        const stalePushRes = await fetch(`${base}/api/sync/state`, {
+          method: 'PUT',
+          headers: buildHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ state: pushedState }),
+        });
+        const stalePushJson = (await stalePushRes.json()) as { state?: CimesState };
+        const mergedAfterStale = stalePushJson.state?.jornadas.find((j) => j.id === testProtocolId);
+
+        s8Tests.push({
+          id: 'S8-04',
+          suiteId: 'multi_dispositivo_sync',
+          label: 'Merge Anti-Conflito: Sync do Operador Preserva Respostas Recentes do Celular',
+          passed:
+            stalePushRes.ok &&
+            mergedAfterStale?.statusConfirmacao === 'REAGENDAMENTO_SOLICITADO' &&
+            mergedAfterStale?.statusClinica === 'REAGENDAMENTO_SOLICITADO' &&
+            (mergedAfterStale?.comunicacaoAgendamento?.length || 0) >= 2,
+          detail:
+            'Respostas do paciente e da clínica preservadas integralmente mesmo após envio concorrente do operador',
+        });
+
+        // Restore original server state cleanly
+        if (snapshotBefore) {
+          await fetch(`${base}/api/sync/state`, {
+            method: 'PUT',
+            headers: buildHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ state: snapshotBefore }),
+          });
+        }
       }
-
-      const baseStateForSync: CimesState = snapshotBefore || state;
-      const syntheticJourney: JornadaOCI = {
-        id: testProtocolId,
-        paciente: 'JOAO TESTE MULTI DISPOSITIVO',
-        nomeMae: 'MARIA TESTE',
-        cns: '701122334455667',
-        cpf: '111.222.333-44',
-        whatsapp: '38999887766',
-        municipio: 'Salinas',
-        ociCode: '09.01.01.001-8',
-        valorBrutoSnapshot: 600,
-        cnes: targetCnes,
-        dataInicio: new Date().toISOString().slice(0, 10),
-        dataAgendada: '2026-12-15',
-        horaAgendada: '09:00',
-        prazoTotal: 30,
-        diasRestantes: 25,
-        statusClinica: 'PENDENTE',
-        statusConfirmacao: 'PENDENTE',
-        laudoEntregue: false,
-        pago70: false,
-        pago30: false,
-        apacNumero: '',
-        apacStage: 'A_FATURAR',
-        historicoReagendamentos: [],
-      };
-
-      const pushedState: CimesState = {
-        ...baseStateForSync,
-        jornadas: [
-          syntheticJourney,
-          ...baseStateForSync.jornadas.filter((j) => j.id !== testProtocolId),
-        ],
-      };
-
-      const putRes = await fetch(`${base}/api/sync/state`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ state: pushedState }),
-      });
-
-      // S8-01: Patient phone fetches newly created protocol (including trailing punctuation from WhatsApp!)
-      const patGetRes = await fetch(
-        `${base}/api/portal/paciente/${encodeURIComponent(`${testProtocolId.toLowerCase()}.`)}`
-      );
-      const patGetJson = (await patGetRes.json()) as {
-        ok?: boolean;
-        portalView?: Record<string, unknown>;
-      };
-      const rawPatStr = JSON.stringify(patGetJson.portalView || {});
-      const zeroLeakPatient =
-        !rawPatStr.includes('701122334455667') &&
-        !rawPatStr.includes('111.222.333-44') &&
-        !rawPatStr.includes('09.01.01.001-8');
-
-      s8Tests.push({
-        id: 'S8-01',
-        suiteId: 'multi_dispositivo_sync',
-        label: 'Descoberta de Novo Protocolo no Celular do Paciente (Zero CID / LGPD)',
-        passed:
-          putRes.ok &&
-          patGetRes.ok &&
-          Boolean(patGetJson.ok) &&
-          patGetJson.portalView?.id === testProtocolId &&
-          zeroLeakPatient,
-        detail:
-          patGetRes.ok && zeroLeakPatient
-            ? `Protocolo ${testProtocolId} localizado instantaneamente (com normalização de pontuação) · Zero CNS/CPF/CID exposto`
-            : `Falha ao localizar protocolo externo (HTTP ${patGetRes.status})`,
-      });
-
-      // S8-02: Patient phone confirms and requests reschedule -> Central CIMES polls and recognizes
-      const patConfirmRes = await fetch(
-        `${base}/api/portal/paciente/${encodeURIComponent(testProtocolId)}/respond`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'CONFIRM' }),
-        }
-      );
-      const patReschedRes = await fetch(
-        `${base}/api/portal/paciente/${encodeURIComponent(testProtocolId)}/respond`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'RESCHEDULE',
-            novaData: '2026-12-18',
-            novoPeriodo: 'Tarde (13:30 - 17:00)',
-            motivo: 'Ajuste de transporte TFD municipal',
-          }),
-        }
-      );
-      const centralAfterPat = await fetch(`${base}/api/sync/state`);
-      const centralPatJson = (await centralAfterPat.json()) as { state?: CimesState };
-      const syncedPatJ = centralPatJson.state?.jornadas.find((j) => j.id === testProtocolId);
-
-      s8Tests.push({
-        id: 'S8-02',
-        suiteId: 'multi_dispositivo_sync',
-        label: 'Resposta do Paciente (Confirmar & Reagendar) Reconhecida na Central CIMES',
-        passed:
-          patConfirmRes.ok &&
-          patReschedRes.ok &&
-          syncedPatJ?.statusConfirmacao === 'REAGENDAMENTO_SOLICITADO' &&
-          Boolean(syncedPatJ?.propostaReagendamento?.includes('2026-12-18')),
-        detail: `Central CIMES reconheceu resposta do celular: ${syncedPatJ?.statusConfirmacao || '-'} (${syncedPatJ?.propostaReagendamento || '-'})`,
-      });
-
-      // S8-03: Clinic phone/PC fetches scoped CNES queue and sends proposal + message -> Central recognizes
-      const clinicGetRes = await fetch(`${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}`);
-      const clinicGetJson = (await clinicGetRes.json()) as {
-        ok?: boolean;
-        jornadas?: JornadaOCI[];
-      };
-      const allScopedToCnes = (clinicGetJson.jornadas || []).every(
-        (j) => normalizeCnes7(j.cnes) === targetCnes
-      );
-
-      const clinicPropRes = await fetch(
-        `${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}/respond`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'PROPOSE_SINGLE',
-            journeyId: testProtocolId,
-            novaData: '2026-12-19',
-            novaHora: '14:30',
-            motivo: 'Encaixe prioritário na agenda da clínica',
-          }),
-        }
-      );
-      const clinicMsgRes = await fetch(
-        `${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}/respond`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'SEND_MESSAGE',
-            journeyId: testProtocolId,
-            message: 'Paciente orientado sobre jejum de 8 horas.',
-          }),
-        }
-      );
-
-      const centralAfterClinic = await fetch(`${base}/api/sync/state`);
-      const centralClinicJson = (await centralAfterClinic.json()) as { state?: CimesState };
-      const syncedClinicJ = centralClinicJson.state?.jornadas.find((j) => j.id === testProtocolId);
-
-      s8Tests.push({
-        id: 'S8-03',
-        suiteId: 'multi_dispositivo_sync',
-        label: 'Resposta da Clínica (Proposta & Mensagem CNES) Reconhecida na Central CIMES',
-        passed:
-          clinicGetRes.ok &&
-          allScopedToCnes &&
-          clinicPropRes.ok &&
-          clinicMsgRes.ok &&
-          syncedClinicJ?.statusClinica === 'REAGENDAMENTO_SOLICITADO' &&
-          syncedClinicJ?.propostaPendente?.novaData === '2026-12-19' &&
-          (syncedClinicJ?.comunicacaoAgendamento?.length || 0) >= 2,
-        detail: `CNES ${targetCnes} isolado · Central recebeu proposta ${syncedClinicJ?.propostaPendente?.novaData || '-'} ${syncedClinicJ?.propostaPendente?.novaHora || ''} + ${syncedClinicJ?.comunicacaoAgendamento?.length || 0} mensagens`,
-      });
-
-      // S8-04: Conflict-safe merge: stale operator push NEVER overwrites newer patient/clinic phone responses
-      const stalePushRes = await fetch(`${base}/api/sync/state`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ state: pushedState }),
-      });
-      const stalePushJson = (await stalePushRes.json()) as { state?: CimesState };
-      const mergedAfterStale = stalePushJson.state?.jornadas.find((j) => j.id === testProtocolId);
-
-      s8Tests.push({
-        id: 'S8-04',
-        suiteId: 'multi_dispositivo_sync',
-        label: 'Merge Anti-Conflito: Sync do Operador Preserva Respostas Recentes do Celular',
-        passed:
-          stalePushRes.ok &&
-          mergedAfterStale?.statusConfirmacao === 'REAGENDAMENTO_SOLICITADO' &&
-          mergedAfterStale?.statusClinica === 'REAGENDAMENTO_SOLICITADO' &&
-          (mergedAfterStale?.comunicacaoAgendamento?.length || 0) >= 2,
-        detail:
-          'Respostas do paciente e da clínica preservadas integralmente mesmo após envio concorrente do operador',
-      });
 
       // S8-05: Comprovante Zero CID Paciente → Central CIMES (fallback contingência / GitHub Pages)
       const waConfirm = buildWhatsAppPatientReplyToCimes({
@@ -1645,15 +1790,6 @@ export async function runFullAppAuditSuite(
           ? 'Link wa.me institucional validado para Confirmação e Reagendamento com 0 exposição de CID/CNS/CPF'
           : 'Falha na geração ou conformidade Zero CID do comprovante de retorno ao CIMES',
       });
-
-      // Restore original server state cleanly
-      if (snapshotBefore) {
-        await fetch(`${base}/api/sync/state`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ state: snapshotBefore }),
-        });
-      }
     } catch (err) {
       s8Tests.push({
         id: 'S8-01',

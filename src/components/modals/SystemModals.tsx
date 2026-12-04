@@ -45,6 +45,7 @@ import {
   WorkspaceMetadata,
 } from '../../types/cimes';
 import { DEFAULT_REMINDER_CONFIG, MUNICIPIOS_CIMES } from '../../data/initialState';
+import { getAuthHeaders } from '../../services/authSessionService';
 import {
   evaluateAllReminders,
   formatWhatsAppBR,
@@ -2515,7 +2516,7 @@ export const WhatsAppPreviewModal: React.FC<WhatsAppPreviewModalProps> = ({ payl
     try {
       const response = await fetch('/api/ai/smart-patient-reminder', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           protocolId: smartCtx.protocolId,
           firstName: smartCtx.firstName,

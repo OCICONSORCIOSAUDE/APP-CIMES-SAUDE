@@ -23,6 +23,7 @@ import {
   getZeroSlotCapacityBottlenecks,
   isProviderZeroSlots,
 } from '../../utils/cimesUtils';
+import { getAuthHeaders } from '../../services/authSessionService';
 
 interface RedeMapaGroundingProps {
   prestadores: PrestadorCNES[];
@@ -217,7 +218,7 @@ export const RedeMapaGrounding: React.FC<RedeMapaGroundingProps> = ({
         try {
           const res = await fetch('/api/maps/geocode', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ address: addr }),
           });
           if (res.status === 429) {
@@ -284,7 +285,7 @@ export const RedeMapaGrounding: React.FC<RedeMapaGroundingProps> = ({
       const anchor = userCoords || SALINAS_CENTER;
       const res = await fetch('/api/maps/grounding', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           query: q,
           municipio: municipioRef,

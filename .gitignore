@@ -7,4 +7,6 @@ coverage/
 .env*
 !.env.example
 .cimes-runtime-state.json*
+.cimes-auth-store.json*
+
 

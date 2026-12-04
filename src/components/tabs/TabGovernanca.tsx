@@ -41,12 +41,15 @@ import {
   SimulatedDigitalSignatureMetadata,
 } from '../../utils/cimesUtils';
 import { DRIVE_FOLDER_TAXONOMY } from '../../services/googleWorkspaceService';
+import { getAuthToken, OperatorRole } from '../../services/authSessionService';
+import { OperatorAccessManager } from '../auth/OperatorAccessManager';
 
 interface TabGovernancaProps {
   state: CimesState;
   taxaAdm?: number;
   workspaceMeta?: WorkspaceMetadata;
   operatorName?: string;
+  operatorRole?: OperatorRole;
   onOpenCloudModal?: () => void;
   onExportDbStrategy?: () => void;
   onExportLgpdComplianceReport?: () => void;
@@ -76,6 +79,7 @@ export const TabGovernanca: React.FC<TabGovernancaProps> = ({
   taxaAdm = 8,
   workspaceMeta,
   operatorName = 'Operador Central CIMES',
+  operatorRole,
   onOpenCloudModal,
   onExportDbStrategy,
   onExportLgpdComplianceReport,
@@ -84,7 +88,9 @@ export const TabGovernanca: React.FC<TabGovernancaProps> = ({
   onAuditCompleted,
   onAuditLogsExported,
 }) => {
-  const [subTab, setSubTab] = useState<'db_lgpd' | 'politica_qa' | 'auditoria'>('politica_qa');
+  const [subTab, setSubTab] = useState<'db_lgpd' | 'politica_qa' | 'auditoria' | 'acesso'>(
+    'politica_qa'
+  );
   const [auditReport, setAuditReport] = useState<FullAppAuditReport | null>(null);
   const [runningAudit, setRunningAudit] = useState(false);
 
@@ -184,7 +190,10 @@ export const TabGovernanca: React.FC<TabGovernancaProps> = ({
     setRunningAudit(true);
     setSubTab('politica_qa');
     try {
-      const report = await runFullAppAuditSuite(state, { taxaAdm });
+      const report = await runFullAppAuditSuite(state, {
+        taxaAdm,
+        authToken: getAuthToken() || undefined,
+      });
       setAuditReport(report);
       if (onAuditCompleted) onAuditCompleted(report);
     } finally {
@@ -463,7 +472,22 @@ export const TabGovernanca: React.FC<TabGovernancaProps> = ({
           <Lock className="w-3.5 h-3.5" />
           3. Trilha de Auditoria & Exportação PDF ({state.auditLogs.length})
         </button>
+        <button
+          type="button"
+          onClick={() => setSubTab('acesso')}
+          className={`px-3.5 py-1.5 rounded-md font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+            subTab === 'acesso'
+              ? 'bg-white text-navy-900 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <Users className="w-3.5 h-3.5" />
+          4. Controle de Acesso & Perfis (Custo Zero)
+        </button>
       </div>
+
+      {/* TAB 4: ZERO-COST RBAC OPERATOR ACCESS MANAGER */}
+      {subTab === 'acesso' && <OperatorAccessManager currentUserRole={operatorRole} />}
 
       {/* TAB 1: FULL 100% APP AUDIT & QA CONSOLE */}
       {subTab === 'politica_qa' && (

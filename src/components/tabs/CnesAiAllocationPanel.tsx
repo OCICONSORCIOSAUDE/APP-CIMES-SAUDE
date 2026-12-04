@@ -17,6 +17,7 @@ import {
   buildAiProviderAllocationContext,
   listAllocatableTargets,
 } from '../../utils/cimesUtils';
+import { getAuthHeaders } from '../../services/authSessionService';
 
 interface CnesAiAllocationPanelProps {
   state: CimesState;
@@ -86,7 +87,7 @@ export const CnesAiAllocationPanel: React.FC<CnesAiAllocationPanelProps> = ({
     try {
       const response = await fetch('/api/ai/cnes-allocation', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           target: {
             id: context.target.id,
