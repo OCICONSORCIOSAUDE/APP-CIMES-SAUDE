@@ -102,6 +102,7 @@ export function createInitialState(): CimesState {
   return {
     ociCatalog: JSON.parse(JSON.stringify(DEFAULT_OCI_CATALOG)),
     reminderConfig: { ...DEFAULT_REMINDER_CONFIG },
+    lgpdLastReviewDateIso: isoDaysOffset(-105),
     prestadores: [
       {
         cnes: '1234567',
@@ -121,6 +122,7 @@ export function createInitialState(): CimesState {
         endereco: 'Av. Tiradentes, 410, Centro, Salinas/MG',
         responsavelLegal: 'Dr. Roberto Alencar',
         numeroContrato: 'CT-OCI-2026/4567',
+        dataVencimentoContrato: isoDaysOffset(14),
         contratoAssinadoPdf: 'CONTRATO_MODELO_SALINAS_GOVBR.pdf',
         contratoDriveUrl: '',
         jurCnesOk: true,
@@ -146,6 +148,7 @@ export function createInitialState(): CimesState {
         endereco: 'Rua São João, 188, Centro, Taiobeiras/MG',
         responsavelLegal: 'Dra. Helena Duarte',
         numeroContrato: 'CT-OCI-2026/5519',
+        dataVencimentoContrato: isoDaysOffset(26),
         contratoAssinadoPdf: 'CONTRATO_ALTO_RIO_PARDO_GOVBR.pdf',
         contratoDriveUrl: '',
         jurCnesOk: true,
@@ -171,6 +174,7 @@ export function createInitialState(): CimesState {
         endereco: 'Praça da Matriz, 95, Rio Pardo de Minas/MG',
         responsavelLegal: 'Carlos Eduardo Mendonça',
         numeroContrato: 'CT-OCI-2026/9820',
+        dataVencimentoContrato: isoDaysOffset(75),
         contratoAssinadoPdf: 'CONTRATO_DIAGNOSTICO_GOVBR.pdf',
         contratoDriveUrl: '',
         jurCnesOk: true,
@@ -193,6 +197,7 @@ export function createInitialState(): CimesState {
         email: 'contato@oftalmojequitinhonha.com.br',
         cnpj: '41.002.881/0001-05',
         endereco: 'Rua das Flores, 52, Salinas/MG',
+        dataVencimentoContrato: isoDaysOffset(120),
         jurCnesOk: false,
         jurGovBrOk: false,
         jurFiscalOk: false,
@@ -533,16 +538,37 @@ export function createInitialState(): CimesState {
         ts: new Date().toLocaleString('pt-BR'),
         evento: 'INICIALIZACAO_SISTEMA',
         detalhe: 'CIMES Conecta 360 iniciado com Política Zero CID e trilha auditável LGPD (Lei nº 13.709/2018).',
+        usuario: 'Operador Central CIMES',
+      },
+      {
+        ts: '26/11/2026 15:18:05',
+        evento: 'SYNC_GOOGLE_SHEETS',
+        detalhe: 'Sincronização multiabas (6 abas) concluída com mascaramento LGPD no cofre CIMES_Conecta_360.',
+        usuario: 'Motor de Sincronização CIMES',
       },
       {
         ts: '24/11/2026 16:40:12',
         evento: 'CONCILIACAO_OB_FNS',
         detalhe: 'Ordem Bancária OB-FNS-849210 vinculada à APAC de CLÁUDIA R*** S*** (OCI-904051) — 100% quitada.',
+        usuario: 'Tesouraria FNS / CIMES',
       },
       {
         ts: '20/11/2026 11:05:44',
         evento: 'LOTE_SIA_ENVIADO',
         detalhe: 'Lote APAC Série 7 validado na Malha Fina Pré-SIA e marcado como ENVIADA_SIA.',
+        usuario: 'Operador Central CIMES',
+      },
+      {
+        ts: '04/11/2026 14:20:00',
+        evento: 'HOMOLOGACAO_JURIDICA_CONCLUIDA',
+        detalhe: 'CLÍNICA INTEGRADA ALTO RIO PARDO (CNES 2875519) homologada pelo Setor Jurídico (30 vagas liberadas).',
+        usuario: 'Setor Jurídico CIMES',
+      },
+      {
+        ts: '02/11/2026 09:15:00',
+        evento: 'HOMOLOGACAO_JURIDICA_CONCLUIDA',
+        detalhe: 'HOSPITAL REGIONAL / CLÍNICA MODELO SALINAS (CNES 1234567) homologado pelo Setor Jurídico (40 vagas liberadas).',
+        usuario: 'Setor Jurídico CIMES',
       },
     ],
   };

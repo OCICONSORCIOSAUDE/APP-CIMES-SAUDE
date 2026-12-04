@@ -1344,6 +1344,235 @@ async function startServer() {
     }
   });
 
+  /**
+   * POST /api/ai/cnes-allocation
+   * Uses Gemini (gemini-4-hydrogen) server-side to recommend the best CNES provider
+   * for a patient journey based on occupancy/free slots, average report delivery time,
+   * and geographic proximity (strictly LGPD-minimized, Zero CID).
+   */
+  app.post('/api/ai/cnes-allocation', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawTarget = (body.target || {}) as Record<string, unknown>;
+      const targetId = sanitizeText(rawTarget.id, 40);
+      const targetSource = sanitizeText(rawTarget.source, 30);
+      const targetMunicipio = sanitizeText(rawTarget.municipio, 80);
+      const targetOciArea = sanitizeText(rawTarget.ociArea, 60) || 'Especializada';
+      const targetPrioridade = sanitizeText(rawTarget.prioridade, 20) || 'MEDIA';
+      const targetCurrentCnes = sanitizeText(rawTarget.currentCnes, 14);
+      const targetDays = Number.isFinite(Number(rawTarget.diasEsperaOuRestantes))
+        ? Math.max(0, Math.round(Number(rawTarget.diasEsperaOuRestantes)))
+        : 0;
+
+      const rawCandidates = Array.isArray(body.candidates) ? body.candidates : [];
+      const candidates = rawCandidates
+        .map((c: Record<string, unknown>) => ({
+          cnes: sanitizeText(c?.cnes, 14),
+          nome: sanitizeText(c?.nome, 140),
+          municipio: sanitizeText(c?.municipio, 80),
+          capacidade: Math.max(1, Math.round(Number(c?.capacidade) || 30)),
+          slotsLivres: Math.max(0, Math.round(Number(c?.slotsLivres) || 0)),
+          ocupacaoPct: Math.min(100, Math.max(0, Math.round(Number(c?.ocupacaoPct) || 0))),
+          wipAberto: Math.max(0, Math.round(Number(c?.wipAberto) || 0)),
+          avgLaudoDays: Math.max(0, Number(Number(c?.avgLaudoDays || 0).toFixed(1))),
+          laudoSampleCount: Math.max(0, Math.round(Number(c?.laudoSampleCount) || 0)),
+          distanceKm: Math.max(0, Math.round(Number(c?.distanceKm) || 0)),
+          estimatedWaitDays: Math.max(1, Math.round(Number(c?.estimatedWaitDays) || 1)),
+          compositeScore: Math.min(100, Math.max(0, Math.round(Number(c?.compositeScore) || 0))),
+        }))
+        .filter((c) => Boolean(c.cnes && c.nome && c.slotsLivres > 0))
+        .slice(0, 12);
+
+      if (!targetId || !targetMunicipio || candidates.length === 0) {
+        return res.status(400).json({
+          error:
+            'Parâmetros obrigatórios ausentes: informe os dados da jornada/fila e ao menos um prestador CNES credenciado com vagas livres.',
+        });
+      }
+
+      const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+      if (!geminiKey) {
+        return res.status(503).json({
+          error:
+            'GEMINI_API_KEY não configurada no servidor para a sugestão inteligente de alocação CNES.',
+        });
+      }
+
+      const ai = new GoogleGenAI({
+        apiKey: geminiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const candidatesBlock = candidates
+        .map(
+          (c, idx) =>
+            `${idx + 1}. CNES ${c.cnes} — ${c.nome} (${c.municipio}/MG)\n` +
+            `   • Slots livres: ${c.slotsLivres}/${c.capacidade} (Ocupação: ${c.ocupacaoPct}% · WIP aberto: ${c.wipAberto} jornadas)\n` +
+            `   • Tempo médio de entrega de laudo: ${c.avgLaudoDays} dia(s) (${c.laudoSampleCount} laudo(s) histórico(s))\n` +
+            `   • Distância geográfica do paciente: ${c.distanceKm} km\n` +
+            `   • Espera estimada: ${c.estimatedWaitDays} dia(s) · Índice técnico: ${c.compositeScore}/100`
+        )
+        .join('\n');
+
+      const prompt = [
+        `Atue como especialista em regulação assistencial e pesquisa operacional do Consórcio Intermunicipal de Saúde CIMES (Norte de Minas / Alto Rio Pardo).`,
+        `Objetivo: recomendar o MELHOR prestador CNES elegível para minimizar o tempo total de espera do paciente (agendamento + entrega do laudo) e otimizar o deslocamento TFD.`,
+        ``,
+        `DEMANDA DO USUÁRIO (DADOS MINIMIZADOS LGPD):`,
+        `- Identificador: ${targetId} (${targetSource === 'FILA_MUNICIPAL' ? 'Fila Municipal APS aguardando alocação' : 'Jornada aberta na esteira'})`,
+        `- Município de residência do paciente: ${targetMunicipio}/MG`,
+        `- Área / Prioridade clínica: ${targetOciArea} · Prioridade ${targetPrioridade}`,
+        `- ${targetSource === 'FILA_MUNICIPAL' ? 'Tempo na fila' : 'Prazo restante SLA'}: ${targetDays} dia(s)`,
+        targetCurrentCnes ? `- Prestador atualmente alocado: CNES ${targetCurrentCnes}` : `- Prestador atual: ainda não alocado`,
+        ``,
+        `PRESTADORES CNES ELEGÍVEIS (CREDENCIADOS COM VAGAS LIVRES):`,
+        candidatesBlock,
+        ``,
+        `INSTRUÇÕES OBRIGATÓRIAS:`,
+        `1. Escolha EXATAMENTE UM recommendedCnes presente na lista acima que ofereça o melhor equilíbrio entre slots livres (menor ocupação), menor tempo médio de entrega de laudo e menor distância geográfica para o paciente de ${targetMunicipio}.`,
+        `2. Calcule estimatedWaitReductionDays (inteiro >= 0) representando a economia estimada de dias de espera frente à pior alternativa ou ao prestador atual.`,
+        `3. Em executiveSummary (máx. 2 frases em português), apresente a recomendação direta explicando o ganho prático para o paciente.`,
+        `4. Em occupancyFactor, laudoSpeedFactor e proximityFactor (1 frase objetiva cada), cite os números reais da tabela acima para justificar cada critério.`,
+        `5. Se houver mais de 1 candidato, indique o 2º melhor em alternativeCnes e uma nota curta em alternativeNote.`,
+      ].join('\n');
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'Você é um motor de regulação inteligente do SUS (CIMES Minas Gerais). Analise apenas os dados objetivos fornecidos (slots livres, tempo médio de laudo e distância geográfica em km). Retorne exclusivamente JSON válido conforme o schema, em português brasileiro claro e conciso.',
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.LOW,
+          },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              recommendedCnes: {
+                type: Type.STRING,
+                description: 'Código CNES de 7 dígitos do prestador recomendado (da lista fornecida).',
+              },
+              estimatedWaitReductionDays: {
+                type: Type.INTEGER,
+                description: 'Redução estimada em dias de espera (>= 0).',
+              },
+              executiveSummary: {
+                type: Type.STRING,
+                description: 'Resumo executivo de 1-2 frases explicando a escolha.',
+              },
+              occupancyFactor: {
+                type: Type.STRING,
+                description: 'Análise concisa (1 frase) da ocupação e slots livres.',
+              },
+              laudoSpeedFactor: {
+                type: Type.STRING,
+                description: 'Análise concisa (1 frase) do tempo médio de entrega de laudo.',
+              },
+              proximityFactor: {
+                type: Type.STRING,
+                description: 'Análise concisa (1 frase) da proximidade geográfica / TFD.',
+              },
+              alternativeCnes: {
+                type: Type.STRING,
+                description: 'CNES da 2ª melhor opção, se existir.',
+              },
+              alternativeNote: {
+                type: Type.STRING,
+                description: 'Breve observação sobre a 2ª opção.',
+              },
+            },
+            required: [
+              'recommendedCnes',
+              'estimatedWaitReductionDays',
+              'executiveSummary',
+              'occupancyFactor',
+              'laudoSpeedFactor',
+              'proximityFactor',
+            ],
+          },
+        },
+      });
+
+      const rawText = (response.text || '').trim();
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return res.status(502).json({
+          error: 'A resposta da IA não veio em JSON válido. Tente novamente.',
+        });
+      }
+
+      const rawRecCnes = sanitizeText(parsed.recommendedCnes, 14).replace(/\D/g, '').padStart(7, '0');
+      const matchedRec =
+        candidates.find((c) => c.cnes.replace(/\D/g, '').padStart(7, '0') === rawRecCnes) ||
+        candidates[0];
+
+      const rawAltCnes = sanitizeText(parsed.alternativeCnes, 14).replace(/\D/g, '').padStart(7, '0');
+      const matchedAlt =
+        candidates.find(
+          (c) =>
+            c.cnes.replace(/\D/g, '').padStart(7, '0') === rawAltCnes &&
+            c.cnes !== matchedRec.cnes
+        ) || candidates.find((c) => c.cnes !== matchedRec.cnes);
+
+      const estReduction = Number.isFinite(Number(parsed.estimatedWaitReductionDays))
+        ? Math.max(0, Math.min(45, Math.round(Number(parsed.estimatedWaitReductionDays))))
+        : 0;
+
+      return res.json({
+        ok: true,
+        recommendation: {
+          recommendedCnes: matchedRec.cnes,
+          recommendedProviderName: matchedRec.nome,
+          estimatedWaitReductionDays: estReduction,
+          executiveSummary:
+            sanitizeText(parsed.executiveSummary, 420) ||
+            `${matchedRec.nome} oferece a melhor combinação de vagas livres (${matchedRec.slotsLivres}), agilidade de laudo (${matchedRec.avgLaudoDays}d) e proximidade (${matchedRec.distanceKm} km).`,
+          occupancyFactor:
+            sanitizeText(parsed.occupancyFactor, 260) ||
+            `${matchedRec.slotsLivres}/${matchedRec.capacidade} vagas livres (${matchedRec.ocupacaoPct}% de ocupação).`,
+          laudoSpeedFactor:
+            sanitizeText(parsed.laudoSpeedFactor, 260) ||
+            `Tempo médio de entrega de laudo de ${matchedRec.avgLaudoDays} dia(s).`,
+          proximityFactor:
+            sanitizeText(parsed.proximityFactor, 260) ||
+            `Distância estimada de ${matchedRec.distanceKm} km a partir de ${targetMunicipio}/MG.`,
+          alternativeCnes: matchedAlt?.cnes,
+          alternativeNote:
+            sanitizeText(parsed.alternativeNote, 240) ||
+            (matchedAlt
+              ? `2ª opção: ${matchedAlt.nome} (${matchedAlt.slotsLivres} vagas · ${matchedAlt.distanceKm} km).`
+              : undefined),
+          modelUsed: 'gemini-4-hydrogen',
+          generatedAt: new Date().toLocaleTimeString('pt-BR'),
+        },
+      });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Erro ao gerar sugestão de alocação CNES via IA.';
+      if (/429|quota|RESOURCE_EXHAUSTED/i.test(msg)) {
+        return res.status(429).json({
+          error:
+            'Limite de requisições da IA atingido temporariamente. Aguarde alguns instantes e tente novamente.',
+        });
+      }
+      if (/403|PERMISSION_DENIED|API key/i.test(msg)) {
+        return res.status(403).json({
+          error: 'Chave da API Gemini sem permissão ou inválida no servidor.',
+        });
+      }
+      return res.status(500).json({ error: msg });
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },

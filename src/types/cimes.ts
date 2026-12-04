@@ -41,6 +41,7 @@ export interface PrestadorCNES {
   endereco?: string;
   responsavelLegal?: string;
   numeroContrato?: string;
+  dataVencimentoContrato?: string;
   contratoAssinadoPdf?: string;
   contratoDriveUrl?: string;
   jurCnesOk?: boolean;
@@ -60,6 +61,7 @@ export interface PrestadorUpdatePayload {
   endereco: string;
   responsavelLegal: string;
   numeroContrato: string;
+  dataVencimentoContrato?: string;
   horarioInicio: string;
   horarioFim: string;
   tipoNome: string;
@@ -248,6 +250,7 @@ export interface AuditLogEntry {
   ts: string;
   evento: string;
   detalhe: string;
+  usuario?: string;
 }
 
 export interface CloudConfig {
@@ -328,6 +331,7 @@ export interface CimesState {
   jornadas: JornadaOCI[];
   auditLogs: AuditLogEntry[];
   reminderConfig: ReminderConfig;
+  lgpdLastReviewDateIso?: string;
 }
 
 export interface ToastMessage {
@@ -336,6 +340,8 @@ export interface ToastMessage {
   type: 'success' | 'error' | 'info';
   linkUrl?: string;
   linkLabel?: string;
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 export type AbsenceRiskLevel = 'ALTO' | 'MODERADO' | 'BAIXO';

@@ -1,7 +1,27 @@
 import React, { useMemo, useState } from 'react';
-import { Download, FileSignature, FileText, Search, Upload } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bell,
+  BellRing,
+  CalendarClock,
+  CheckCircle2,
+  Download,
+  FileSignature,
+  FileText,
+  RefreshCw,
+  Search,
+  Upload,
+} from 'lucide-react';
 import { CimesState } from '../../types/cimes';
-import { formatBRL, getJourneyBrutoValue } from '../../utils/cimesUtils';
+import {
+  evaluateExpiringContracts,
+  formatBRL,
+  formatIsoDateBR,
+  getJourneyBrutoValue,
+  LocalPushDeliveryChannel,
+  LocalPushPermissionState,
+  normalizeCnes7,
+} from '../../utils/cimesUtils';
 
 interface TabJuridicoProps {
   state: CimesState;
@@ -14,6 +34,13 @@ interface TabJuridicoProps {
   ) => void;
   onUploadContrato: (file: File, cnes: string) => void;
   onHomologar: (cnes: string) => void;
+  onRenewContract: (cnes: string, months?: number) => void;
+  onUpdateContractDate: (cnes: string, isoDate: string) => void;
+  onEnableBrowserPush: () => Promise<void>;
+  onDispatchLocalPush: () => void;
+  pushPermission: LocalPushPermissionState;
+  lastLocalPushAt: string | null;
+  lastLocalPushChannel: LocalPushDeliveryChannel | null;
 }
 
 export const TabJuridico: React.FC<TabJuridicoProps> = ({
@@ -23,6 +50,13 @@ export const TabJuridico: React.FC<TabJuridicoProps> = ({
   onToggleChecklist,
   onUploadContrato,
   onHomologar,
+  onRenewContract,
+  onUpdateContractDate,
+  onEnableBrowserPush,
+  onDispatchLocalPush,
+  pushPermission,
+  lastLocalPushAt,
+  lastLocalPushChannel,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('TODOS');
@@ -44,20 +78,41 @@ export const TabJuridico: React.FC<TabJuridicoProps> = ({
     [state.prestadores]
   );
 
+  const expirySummary = useMemo(
+    () => evaluateExpiringContracts(state.prestadores, { warningDays: 30 }),
+    [state.prestadores]
+  );
+
+  const expiryByCnes = useMemo(() => {
+    const map = new Map<string, (typeof expirySummary.allEvaluated)[number]>();
+    for (const item of expirySummary.allEvaluated) {
+      map.set(normalizeCnes7(item.cnes), item);
+    }
+    return map;
+  }, [expirySummary]);
+
   const kpis = useMemo(
     () => ({
       total: allCred.length,
       pend: allCred.filter((p) => p.status !== 'CREDENCIADO').length,
       aptos: allCred.filter((p) => p.status === 'CREDENCIADO').length,
       semPdf: allCred.filter((p) => !p.contratoAssinadoPdf).length,
+      vencendo30d: expirySummary.alertCount,
     }),
-    [allCred]
+    [allCred, expirySummary.alertCount]
   );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return allCred.filter((p) => {
-      if (statusFilter !== 'TODOS' && p.status !== statusFilter) return false;
+      if (statusFilter === 'VENCENDO_30D') {
+        const exp = expiryByCnes.get(normalizeCnes7(p.cnes));
+        if (!exp || (exp.expiryStatus !== 'VENCIDO' && exp.expiryStatus !== 'VENCENDO_30D')) {
+          return false;
+        }
+      } else if (statusFilter !== 'TODOS' && p.status !== statusFilter) {
+        return false;
+      }
       if (municipioFilter !== 'TODOS' && p.municipio !== municipioFilter) return false;
       if (
         q &&
@@ -67,7 +122,19 @@ export const TabJuridico: React.FC<TabJuridicoProps> = ({
       }
       return true;
     });
-  }, [allCred, search, statusFilter, municipioFilter]);
+  }, [allCred, expiryByCnes, search, statusFilter, municipioFilter]);
+
+  const pushStatusLabel =
+    pushPermission === 'granted'
+      ? 'Push do Navegador ativo'
+      : pushPermission === 'denied'
+      ? 'Push bloqueado no navegador · Modo Alerta Local In-App'
+      : pushPermission === 'unsupported'
+      ? 'Modo Alerta Local In-App ativo'
+      : 'Push do Navegador aguardando permissão (Alerta Local In-App ativo)';
+
+  const hasExpired = expirySummary.expiredCount > 0;
+  const hasAlerts = expirySummary.alertCount > 0;
 
   return (
     <div className="space-y-5">
@@ -78,7 +145,7 @@ export const TabJuridico: React.FC<TabJuridicoProps> = ({
           </h1>
           <p className="text-xs text-slate-600 mt-1">
             Esteira de credenciamento permanente, checklist obrigatório de conformidade (Arts. 72 e
-            79), volume de atendimento por contrato e relatório gerencial.
+            79), vigilância de vencimento contratual (≤ 30 dias) e relatório gerencial.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -98,6 +165,141 @@ export const TabJuridico: React.FC<TabJuridicoProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Card de Alerta — Notificação Push Local & Vencimento Contratual <= 30 dias */}
+      <section
+        role="alert"
+        aria-live="polite"
+        className={`rounded-xl border p-5 space-y-4 ${
+          hasExpired
+            ? 'bg-rose-50/70 border-rose-300'
+            : hasAlerts
+            ? 'bg-amber-50/70 border-amber-300'
+            : 'bg-emerald-50/60 border-emerald-200'
+        }`}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div
+              className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                hasExpired
+                  ? 'bg-rose-100 text-rose-700'
+                  : hasAlerts
+                  ? 'bg-amber-100 text-amber-800'
+                  : 'bg-emerald-100 text-emerald-700'
+              }`}
+            >
+              {hasAlerts ? (
+                <BellRing className="w-5 h-5" />
+              ) : (
+                <CheckCircle2 className="w-5 h-5" />
+              )}
+            </div>
+            <div>
+              <h2
+                className={`text-sm font-bold tracking-tight ${
+                  hasExpired
+                    ? 'text-rose-900'
+                    : hasAlerts
+                    ? 'text-amber-950'
+                    : 'text-emerald-900'
+                }`}
+              >
+                {hasAlerts
+                  ? `Alerta de Vencimento Contratual (≤ 30 dias) — ${expirySummary.alertCount} prestador(es) exigem renovação`
+                  : 'Vigência Contratual Regular — Nenhum contrato vencendo nos próximos 30 dias'}
+              </h2>
+              <p className="text-xs text-slate-700 mt-0.5">
+                Notificação Push Local para o operador: monitora automaticamente contratos com
+                vencimento nos próximos 30 dias ({pushStatusLabel}).
+              </p>
+              {lastLocalPushAt && (
+                <p className="text-[11px] text-slate-600 mt-1 font-mono tabular-nums">
+                  Último Push Local disparado às {lastLocalPushAt} (
+                  {lastLocalPushChannel === 'BROWSER_PUSH'
+                    ? 'Notificação Nativa do Navegador + Alerta Operador'
+                    : 'Alerta Push Local In-App'}
+                  )
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {pushPermission === 'default' && (
+              <button
+                type="button"
+                onClick={() => void onEnableBrowserPush()}
+                className="px-3.5 py-2 rounded-lg bg-navy-900 hover:bg-navy-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Bell className="w-3.5 h-3.5 text-amber-400" />
+                Ativar Push do Navegador
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onDispatchLocalPush}
+              className={`px-3.5 py-2 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                hasAlerts
+                  ? 'bg-white border-amber-300 text-amber-950 hover:bg-amber-100/60'
+                  : 'bg-white border-emerald-300 text-emerald-900 hover:bg-emerald-100/60'
+              }`}
+            >
+              <BellRing className="w-3.5 h-3.5" />
+              Disparar Push Local Agora
+            </button>
+          </div>
+        </div>
+
+        {hasAlerts && (
+          <div className="bg-white border border-amber-200 rounded-lg divide-y divide-slate-100">
+            {expirySummary.alerts.map((alert) => {
+              const isExpired = alert.expiryStatus === 'VENCIDO';
+              const countdownText = isExpired
+                ? `Vencido há ${Math.abs(alert.daysRemaining)} dia(s)`
+                : alert.daysRemaining === 0
+                ? 'Vence hoje'
+                : `Vence em ${alert.daysRemaining} dia(s)`;
+
+              return (
+                <div
+                  key={alert.cnes}
+                  className="px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+                          isExpired ? 'text-rose-700' : 'text-amber-800'
+                        }`}
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span className="font-mono tabular-nums">{countdownText}</span>
+                      </span>
+                      <span className="text-slate-300">·</span>
+                      <span className="text-xs font-bold text-navy-900 truncate">
+                        {alert.nome}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 mt-0.5 font-mono tabular-nums">
+                      CNES {alert.cnes} · Contrato {alert.numeroContrato} · {alert.municipio}/MG ·
+                      Vigência até {formatIsoDateBR(alert.dataVencimentoIso)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onRenewContract(alert.cnes, 12)}
+                    className="px-3 py-1.5 rounded-lg bg-navy-900 hover:bg-navy-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />
+                    Renovar Vigência (+12 meses)
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
@@ -123,11 +325,23 @@ export const TabJuridico: React.FC<TabJuridicoProps> = ({
           <div className="text-[11px] text-slate-500 mt-1">Credenciados ativos na rede</div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs font-medium text-rose-700">Sem Contrato PDF Assinado</div>
-          <div className="text-2xl font-bold text-rose-700 mt-1 font-mono tabular-nums">
-            {kpis.semPdf}
+          <div
+            className={`text-xs font-medium ${
+              kpis.vencendo30d > 0 ? 'text-rose-700' : 'text-emerald-700'
+            }`}
+          >
+            Vencendo em ≤ 30 Dias
           </div>
-          <div className="text-[11px] text-slate-500 mt-1">Requer regularização imediata</div>
+          <div
+            className={`text-2xl font-bold mt-1 font-mono tabular-nums ${
+              kpis.vencendo30d > 0 ? 'text-rose-700' : 'text-emerald-700'
+            }`}
+          >
+            {kpis.vencendo30d}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1 font-mono tabular-nums">
+            {kpis.semPdf} sem contrato PDF assinado
+          </div>
         </div>
       </div>
 
@@ -149,6 +363,9 @@ export const TabJuridico: React.FC<TabJuridicoProps> = ({
           className="px-3 py-2 border border-slate-200 rounded-lg font-medium text-slate-700 bg-white"
         >
           <option value="TODOS">Todos os Status Jurídicos</option>
+          <option value="VENCENDO_30D">
+            Contratos Vencendo ≤ 30 dias ({expirySummary.alertCount})
+          </option>
           <option value="CREDENCIADO">Homologados Aptos</option>
           <option value="AGUARDANDO_JURIDICO">Aguardando Parecer Jurídico</option>
         </select>
@@ -180,6 +397,10 @@ export const TabJuridico: React.FC<TabJuridicoProps> = ({
             const c3 = Boolean(p.jurFiscalOk);
             const todosOk = c1 && c2 && c3;
 
+            const expInfo = expiryByCnes.get(normalizeCnes7(p.cnes));
+            const isExpiringSoon = expInfo?.expiryStatus === 'VENCENDO_30D';
+            const isContractExpired = expInfo?.expiryStatus === 'VENCIDO';
+
             const jornadasPrest = state.jornadas.filter((j) => j.cnes === p.cnes);
             const laudosPrest = jornadasPrest.filter((j) => j.laudoEntregue).length;
             const brutoExecutado = jornadasPrest.reduce(
@@ -190,7 +411,13 @@ export const TabJuridico: React.FC<TabJuridicoProps> = ({
             return (
               <div
                 key={p.cnes}
-                className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+                className={`bg-white border rounded-xl p-5 space-y-4 ${
+                  isContractExpired
+                    ? 'border-rose-300'
+                    : isExpiringSoon
+                    ? 'border-amber-300'
+                    : 'border-slate-200'
+                }`}
               >
                 <div className="flex items-start justify-between gap-3">
                   <div>
@@ -211,6 +438,65 @@ export const TabJuridico: React.FC<TabJuridicoProps> = ({
                   <span className="font-mono text-xs font-semibold text-slate-600 shrink-0">
                     {p.numeroContrato || `CT-OCI-2026/${p.cnes.slice(-4)}`}
                   </span>
+                </div>
+
+                {/* Vigência Contratual Row */}
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs ${
+                    isContractExpired
+                      ? 'bg-rose-50/70 border-rose-200 text-rose-900'
+                      : isExpiringSoon
+                      ? 'bg-amber-50/70 border-amber-200 text-amber-950'
+                      : 'bg-slate-50 border-slate-200 text-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <CalendarClock className="w-3.5 h-3.5 shrink-0" />
+                    <span className="font-semibold whitespace-nowrap">Vigência:</span>
+                    <input
+                      type="date"
+                      aria-label={`Data de vencimento do contrato de ${p.nome}`}
+                      value={p.dataVencimentoContrato || ''}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          onUpdateContractDate(p.cnes, e.target.value);
+                        }
+                      }}
+                      className="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-800 font-mono text-[11px] tabular-nums"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {expInfo ? (
+                      <span
+                        className={`text-[11px] font-semibold font-mono tabular-nums ${
+                          isContractExpired
+                            ? 'text-rose-700'
+                            : isExpiringSoon
+                            ? 'text-amber-800'
+                            : 'text-emerald-700'
+                        }`}
+                      >
+                        {isContractExpired
+                          ? `Vencido há ${Math.abs(expInfo.daysRemaining)}d`
+                          : isExpiringSoon
+                          ? expInfo.daysRemaining === 0
+                            ? 'Vence hoje'
+                            : `Vence em ${expInfo.daysRemaining}d`
+                          : `Regular (${expInfo.daysRemaining}d)`}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-slate-500">Sem vigência</span>
+                    )}
+                    {(isContractExpired || isExpiringSoon) && (
+                      <button
+                        type="button"
+                        onClick={() => onRenewContract(p.cnes, 12)}
+                        className="px-2.5 py-1 rounded bg-navy-900 hover:bg-navy-800 text-white text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Renovar +12m
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* Production Summary Row */}
@@ -291,7 +577,7 @@ export const TabJuridico: React.FC<TabJuridicoProps> = ({
 
                 {/* Actions */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
-                  <label className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold inline-flex items-center gap-1.5 cursor-pointer">
+                  <label className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer">
                     <Upload className="w-3.5 h-3.5" />
                     Anexar PDF Gov.br
                     <input
@@ -307,7 +593,7 @@ export const TabJuridico: React.FC<TabJuridicoProps> = ({
                   </label>
                   <button
                     onClick={() => onHomologar(p.cnes)}
-                    className={`px-4 py-1.5 rounded-lg font-semibold transition-colors cursor-pointer ${
+                    className={`px-4 py-1.5 rounded-lg font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       isApto
                         ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
                         : todosOk

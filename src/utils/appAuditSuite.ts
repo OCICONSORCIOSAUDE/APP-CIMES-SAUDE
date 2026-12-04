@@ -4,7 +4,9 @@ import { CimesState, JornadaOCI, ReminderAlertCode } from '../types/cimes';
 import {
   analyzePatientAbsenceAndClinicSlots,
   applyPrestadorUpdate,
+  buildAiProviderAllocationContext,
   buildLgpdComplianceReportData,
+  buildSimulatedDigitalSignature,
   buildSmartCriticalGroups,
   buildWhatsAppCimesReplyMessage,
   buildWhatsAppClinicMessage,
@@ -15,14 +17,22 @@ import {
   computeLaudoDeliveryDispersion,
   computeLeanFlowMetrics,
   computeLeanPerformanceByProvider,
+  computeMunicipalityDistanceKm,
+  computeRenewedContractDateIso,
   computeSyncAuditHash64,
   createPrestadorEntry,
+  dispatchLgpdReviewOverduePush,
+  dispatchLocalContractPushNotification,
   downloadMinutaContratualPDF,
   evaluateAllReminders,
+  evaluateExpiringContracts,
   evaluateJourneyReminders,
+  evaluateLgpdComplianceReview,
   exportDatabaseLgpdArchitecturePDF,
+  exportFilteredAuditLogsPDF,
   exportLgpdComplianceReportPDF,
   exportLeanPerformanceAnalysisPDF,
+  filterAuditLogs,
   formatBRL,
   formatWhatsAppBR,
   generateOfficialAPACSerie7,
@@ -31,6 +41,9 @@ import {
   getJourneyBrutoValue,
   getOCIPriceTotal,
   getOfficialCNESFichaUrl,
+  getZeroSlotCapacityBottlenecks,
+  isProviderZeroSlots,
+  listAllocatableTargets,
   maskCNS,
   maskNameLGPD,
   normalizeCnes7,
@@ -771,6 +784,121 @@ export async function runFullAppAuditSuite(
       passed: slotsValid && aiRouteValidationOk,
       detail: `Risco ${smartAnalysis?.riskLevel || '-'} (${smartAnalysis?.riskScore ?? 0}/100) · ${smartAnalysis?.candidateSlots.length ?? 0} horários úteis na janela ${smartAnalysis?.clinicWindowLabel || '-'} · ${aiRouteDetail}`,
     });
+
+    // S5-09: Exportação Avançada de Logs de Auditoria (Filtros Usuário/Data/Ação + Assinatura Digital Simulada)
+    const sampleAuditLogs = [
+      {
+        ts: '02/11/2026 09:15:00',
+        evento: 'HOMOLOGACAO_JURIDICA_CONCLUIDA',
+        detalhe: 'Prestador CNES 1234567 homologado',
+        usuario: 'Setor Jurídico CIMES',
+      },
+      {
+        ts: '26/11/2026 15:18:05',
+        evento: 'SYNC_GOOGLE_SHEETS',
+        detalhe: 'Sincronização multiabas concluída',
+        usuario: 'Motor de Sincronização CIMES',
+      },
+      {
+        ts: '28/11/2026 10:00:00',
+        evento: 'CONCILIACAO_OB_FNS',
+        detalhe: 'OB-FNS-849210 conciliada',
+        usuario: 'Tesouraria FNS / CIMES',
+      },
+    ];
+    const onlyHomologacao = filterAuditLogs(sampleAuditLogs, { actionType: 'HOMOLOGACAO' });
+    const onlySync = filterAuditLogs(sampleAuditLogs, { actionType: 'SYNC' });
+    const byUserAndDate = filterAuditLogs(sampleAuditLogs, {
+      usuario: 'Motor de Sincronização CIMES',
+      dateFrom: '2026-11-20',
+      dateTo: '2026-11-27',
+    });
+    const sigA = buildSimulatedDigitalSignature(
+      onlyHomologacao,
+      { actionType: 'HOMOLOGACAO' },
+      { name: 'Gestor CIMES', signedAtIso: '2026-12-01T12:00:00.000Z' }
+    );
+    const sigB = buildSimulatedDigitalSignature(
+      onlyHomologacao,
+      { actionType: 'HOMOLOGACAO' },
+      { name: 'Gestor CIMES', signedAtIso: '2026-12-01T12:00:00.000Z' }
+    );
+    const sigTampered = buildSimulatedDigitalSignature(
+      onlySync,
+      { actionType: 'SYNC' },
+      { name: 'Gestor CIMES', signedAtIso: '2026-12-01T12:00:00.000Z' }
+    );
+    const auditExportOk =
+      typeof exportFilteredAuditLogsPDF === 'function' &&
+      onlyHomologacao.length === 1 &&
+      onlyHomologacao[0]?.evento === 'HOMOLOGACAO_JURIDICA_CONCLUIDA' &&
+      onlySync.length === 1 &&
+      onlySync[0]?.evento === 'SYNC_GOOGLE_SHEETS' &&
+      byUserAndDate.length === 1 &&
+      byUserAndDate[0]?.usuarioResolvido === 'Motor de Sincronização CIMES' &&
+      sigA.documentHash64.length === 64 &&
+      sigA.signatureBlockHex.length === 128 &&
+      sigA.verificationCode.startsWith('CIMES-SIG-') &&
+      sigA.documentHash64 === sigB.documentHash64 &&
+      sigA.documentHash64 !== sigTampered.documentHash64;
+
+    s5Tests.push({
+      id: 'S5-09',
+      suiteId: 'lgpd_portais',
+      label: 'Exportação Avançada de Logs de Auditoria (Filtros Usuário/Data/Ação + PDF Assinado)',
+      passed: auditExportOk,
+      detail: `Filtros validados (HOMOLOGACAO: ${onlyHomologacao.length}, SYNC: ${onlySync.length}, Usuário+Data: ${byUserAndDate.length}) · Assinatura Simulada ${sigA.verificationCode} determinística e sensível a mutações`,
+    });
+
+    // S5-10: Indicador de Data de Revisão de Conformidade LGPD & Alerta > 90 dias
+    const refReviewIso = '2026-12-01';
+    const evalOverdue = evaluateLgpdComplianceReview(
+      { lgpdLastReviewDateIso: '2026-08-18', auditLogs: [] }, // 105 days
+      { maxIntervalDays: 90, referenceDateIso: refReviewIso }
+    );
+    const evalWarning = evaluateLgpdComplianceReview(
+      { lgpdLastReviewDateIso: '2026-09-12', auditLogs: [] }, // 80 days
+      { maxIntervalDays: 90, referenceDateIso: refReviewIso }
+    );
+    const evalFresh = evaluateLgpdComplianceReview(
+      { lgpdLastReviewDateIso: '2026-12-01', auditLogs: [] }, // 0 days (renovado hoje)
+      { maxIntervalDays: 90, referenceDateIso: refReviewIso }
+    );
+    const evalFromLogFallback = evaluateLgpdComplianceReview(
+      {
+        auditLogs: [
+          {
+            ts: '20/11/2026 10:00:00',
+            evento: 'EXPORTACAO_RELATORIO_CONFORMIDADE_LGPD',
+            detalhe: 'Relatório ROPA gerado',
+          },
+        ],
+      },
+      { maxIntervalDays: 90, referenceDateIso: refReviewIso }
+    );
+    const overdueAlert = dispatchLgpdReviewOverduePush(evalOverdue);
+    const lgpdReviewOk =
+      evalOverdue.isOverdue === true &&
+      evalOverdue.status === 'ATRASADO_90D' &&
+      evalOverdue.daysSinceLastReview === 105 &&
+      evalOverdue.overdueDays === 15 &&
+      evalWarning.isOverdue === false &&
+      evalWarning.status === 'PROXIMO_VENCIMENTO' &&
+      evalFresh.isOverdue === false &&
+      evalFresh.status === 'EM_DIA' &&
+      evalFresh.daysUntilDue === 90 &&
+      evalFromLogFallback.lastReviewDateIso === '2026-11-20' &&
+      evalFromLogFallback.status === 'EM_DIA' &&
+      overdueAlert.dispatched === true &&
+      overdueAlert.title.includes('90 dias');
+
+    s5Tests.push({
+      id: 'S5-10',
+      suiteId: 'lgpd_portais',
+      label: 'Indicador de Data de Revisão de Conformidade LGPD & Alerta à Gestão (> 90 dias)',
+      passed: lgpdReviewOk,
+      detail: `105d -> ATRASADO_90D (+15d, alerta disparado) · 80d -> PROXIMO_VENCIMENTO · Renovado hoje -> EM_DIA (90d restantes) · Fallback auditLogs OK`,
+    });
   }
   suites.push({
     id: 'lgpd_portais',
@@ -1131,6 +1259,139 @@ export async function runFullAppAuditSuite(
       label: 'Compatibilidade Apps Script (/exec): doGet Seguro, Ping & Trava Anti-Sobrescrita',
       passed: appsScriptOk,
       detail: 'Template Code.gs validado com leitura segura GET, ping POST e proteção de base vazia',
+    });
+
+    // S7-06: Indicador de Gargalo de Capacidade (0 vagas livres) no Mapa da Rede & CNES
+    const baseBottlenecks = getZeroSlotCapacityBottlenecks(state.prestadores);
+    const activeSample = state.prestadores.find((p) => p.status === 'CREDENCIADO' && p.slotsLivres > 0);
+    const simulatedZeroList = activeSample
+      ? state.prestadores.map((p) =>
+          p.cnes === activeSample.cnes ? { ...p, slotsLivres: 0 } : p
+        )
+      : state.prestadores;
+    const afterZeroBottlenecks = getZeroSlotCapacityBottlenecks(simulatedZeroList);
+    const bottleneckTestOk =
+      baseBottlenecks.bottleneckProviders.every((p) => isProviderZeroSlots(p)) &&
+      Boolean(activeSample) &&
+      afterZeroBottlenecks.totalBottlenecks === baseBottlenecks.totalBottlenecks + 1 &&
+      afterZeroBottlenecks.activeCredenciadosZeroSlots ===
+        baseBottlenecks.activeCredenciadosZeroSlots + 1;
+
+    s7Tests.push({
+      id: 'S7-06',
+      suiteId: 'cadastro_fluxos_e2e',
+      label: 'Indicador de Gargalo de Capacidade (0 vagas livres) no Mapa da Rede & CNES',
+      passed: bottleneckTestOk,
+      detail: `Base atual: ${baseBottlenecks.totalBottlenecks} unidade(s) com 0 vagas · Simulação em tempo real: ${afterZeroBottlenecks.totalBottlenecks} (+1 credenciado ativo esgotado)`,
+    });
+
+    // S7-07: Notificação Push Local & Alerta de Vencimento Contratual (<= 30 dias)
+    const refIso = '2026-12-01';
+    const syntheticContracts = [
+      {
+        ...state.prestadores[0],
+        cnes: '9100001',
+        nome: 'CLÍNICA CONTRATO VENCIDO',
+        status: 'CREDENCIADO' as const,
+        dataVencimentoContrato: '2026-11-26', // -5d
+      },
+      {
+        ...state.prestadores[0],
+        cnes: '9100002',
+        nome: 'CLÍNICA VENCENDO EM 15 DIAS',
+        status: 'CREDENCIADO' as const,
+        dataVencimentoContrato: '2026-12-16', // +15d
+      },
+      {
+        ...state.prestadores[0],
+        cnes: '9100003',
+        nome: 'CLÍNICA VIGÊNCIA REGULAR',
+        status: 'CREDENCIADO' as const,
+        dataVencimentoContrato: '2027-03-15', // +104d
+      },
+    ];
+    const evalSynthetic = evaluateExpiringContracts(syntheticContracts, {
+      warningDays: 30,
+      referenceDateIso: refIso,
+    });
+    const renewedIso = computeRenewedContractDateIso('2026-12-16', 12, refIso);
+    const evalAfterRenewal = evaluateExpiringContracts(
+      syntheticContracts.map((p) =>
+        p.cnes === '9100002' ? { ...p, dataVencimentoContrato: renewedIso } : p
+      ),
+      { warningDays: 30, referenceDateIso: refIso }
+    );
+    const pushDispatch = dispatchLocalContractPushNotification(evalSynthetic);
+    const seededExpiry = evaluateExpiringContracts(state.prestadores, { warningDays: 30 });
+    const contractPushOk =
+      evalSynthetic.expiredCount === 1 &&
+      evalSynthetic.expiringWithin30Count === 1 &&
+      evalSynthetic.regularCount === 1 &&
+      evalSynthetic.alertCount === 2 &&
+      evalSynthetic.alerts[0]?.cnes === '9100001' &&
+      evalAfterRenewal.expiringWithin30Count === 0 &&
+      evalAfterRenewal.regularCount === 2 &&
+      pushDispatch.dispatched === true &&
+      pushDispatch.title.includes('30 dias') &&
+      seededExpiry.alertCount >= 1;
+
+    s7Tests.push({
+      id: 'S7-07',
+      suiteId: 'cadastro_fluxos_e2e',
+      label: 'Notificação Push Local & Alerta de Vencimento Contratual (≤ 30 dias · Credenciamento Legal)',
+      passed: contractPushOk,
+      detail: `Classificação validada (1 vencido, 1 ≤30d, 1 regular) · Renovação +12m (${renewedIso}) zera alerta · Push Local (${pushDispatch.channel}) · Base ativa: ${seededExpiry.alertCount} contrato(s) em alerta`,
+    });
+
+    // S7-08: Motor de Alocação Inteligente CNES via IA (Slots Livres + Tempo Médio de Laudo + Distância Geográfica)
+    const distSame = computeMunicipalityDistanceKm('Salinas', 'Salinas');
+    const distSalinasTaiobeiras = computeMunicipalityDistanceKm('Salinas', 'Taiobeiras');
+    const allocTargets = listAllocatableTargets(state);
+    const firstTarget = allocTargets[0];
+    const allocCtx = firstTarget
+      ? buildAiProviderAllocationContext(state, firstTarget.id, firstTarget.source)
+      : null;
+
+    let endpointValidationOk = true;
+    let endpointStatusLabel = 'offline-skip';
+    try {
+      const apiBase = options?.apiBaseUrl ?? '';
+      const badRes = await fetch(`${apiBase}/api/ai/cnes-allocation`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      endpointValidationOk = badRes.status === 400;
+      endpointStatusLabel = `HTTP ${badRes.status}`;
+    } catch {
+      endpointValidationOk = false;
+      endpointStatusLabel = 'unreachable';
+    }
+
+    const aiCnesAllocOk =
+      distSame === 0 &&
+      distSalinasTaiobeiras > 20 &&
+      allocTargets.length >= 1 &&
+      Boolean(allocCtx) &&
+      (allocCtx?.candidates.length || 0) >= 1 &&
+      Boolean(
+        allocCtx?.candidates.every(
+          (c) =>
+            c.slotsLivres > 0 &&
+            c.avgLaudoDays > 0 &&
+            c.distanceKm >= 0 &&
+            c.ocupacaoPct >= 0 &&
+            c.ocupacaoPct <= 100
+        )
+      ) &&
+      endpointValidationOk;
+
+    s7Tests.push({
+      id: 'S7-08',
+      suiteId: 'cadastro_fluxos_e2e',
+      label: 'Alocação Inteligente CNES via IA (Ocupação, Tempo Médio de Laudo, Proximidade & Rota API)',
+      passed: aiCnesAllocOk,
+      detail: `Distância Salinas→Salinas=${distSame}km · Salinas→Taiobeiras=${distSalinasTaiobeiras}km · ${allocTargets.length} demanda(s) · ${allocCtx?.candidates.length || 0} prestador(es) elegível(is) (0-slot excluídos: ${allocCtx?.excludedZeroSlotCount || 0}) · Validação /api/ai/cnes-allocation=${endpointStatusLabel}`,
     });
   }
   suites.push({

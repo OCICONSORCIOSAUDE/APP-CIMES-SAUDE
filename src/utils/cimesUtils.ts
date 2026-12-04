@@ -2,6 +2,7 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
   AbsenceRiskLevel,
+  AuditLogEntry,
   CimesState,
   CloudConfig,
   FilaMunicipalItem,
@@ -10,6 +11,7 @@ import {
   OciCatalogItem,
   PatientAbsenceAnalysis,
   PrestadorCNES,
+  PrestadorStatus,
   PrestadorUpdatePayload,
   ReminderAlert,
   ReminderAlertCode,
@@ -742,6 +744,7 @@ export function exportControleJuridicoCSV(state: CimesState) {
     'CNPJ',
     'Municipio',
     'Contrato',
+    'Vigencia_Contrato',
     'Status_Juridico',
     'Capacidade_Vagas',
     'Atendimentos_Realizados',
@@ -759,6 +762,7 @@ export function exportControleJuridicoCSV(state: CimesState) {
           p.cnpj || '',
           p.municipio || '',
           p.numeroContrato || '',
+          p.dataVencimentoContrato || '',
           p.status,
           p.capacidade || 30,
           jPrest.length,
@@ -1915,6 +1919,10 @@ export function applyPrestadorUpdate(
       endereco: updates.endereco.trim(),
       responsavelLegal: updates.responsavelLegal.trim(),
       numeroContrato: updates.numeroContrato.trim(),
+      dataVencimentoContrato:
+        updates.dataVencimentoContrato !== undefined
+          ? updates.dataVencimentoContrato.trim() || undefined
+          : p.dataVencimentoContrato,
       horarioInicio: updates.horarioInicio || p.horarioInicio || '07:00',
       horarioFim: updates.horarioFim || p.horarioFim || '18:00',
       tipoNome: updates.tipoNome.trim() || p.tipoNome || '036 - Clínica Especializada',
@@ -1981,6 +1989,7 @@ export function createPrestadorEntry(
     endereco: payload.endereco.trim(),
     responsavelLegal: payload.responsavelLegal.trim(),
     numeroContrato: payload.numeroContrato.trim(),
+    dataVencimentoContrato: payload.dataVencimentoContrato?.trim() || undefined,
     jurCnesOk: payload.status === 'CREDENCIADO',
     jurGovBrOk: payload.status === 'CREDENCIADO',
     jurFiscalOk: payload.status === 'CREDENCIADO',
@@ -3795,6 +3804,1172 @@ export function computeFnsAccountabilityRadar(
     items,
   };
 }
+
+/* -------------------------------------------------------------------------- */
+/* GARGALOS DE CAPACIDADE (0 VAGAS LIVRES) — MAPA DA REDE & CNES              */
+/* -------------------------------------------------------------------------- */
+
+export interface CapacityBottleneckSummary {
+  totalProviders: number;
+  bottleneckProviders: PrestadorCNES[];
+  totalBottlenecks: number;
+  activeCredenciadosZeroSlots: number;
+}
+
+export function isProviderZeroSlots(prestador: Pick<PrestadorCNES, 'slotsLivres'>): boolean {
+  return Number(prestador.slotsLivres ?? 0) <= 0;
+}
+
+export function getZeroSlotCapacityBottlenecks(
+  prestadores: PrestadorCNES[]
+): CapacityBottleneckSummary {
+  const bottleneckProviders = prestadores.filter((p) => isProviderZeroSlots(p));
+  const activeCredenciadosZeroSlots = bottleneckProviders.filter(
+    (p) => p.status === 'CREDENCIADO'
+  ).length;
+  return {
+    totalProviders: prestadores.length,
+    bottleneckProviders,
+    totalBottlenecks: bottleneckProviders.length,
+    activeCredenciadosZeroSlots,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* NOTIFICAÇÃO PUSH LOCAL & ALERTA DE VENCIMENTO CONTRATUAL (<= 30 DIAS)      */
+/* -------------------------------------------------------------------------- */
+
+export type ContractExpiryStatus = 'VENCIDO' | 'VENCENDO_30D' | 'REGULAR' | 'SEM_DATA';
+export type LocalPushPermissionState = 'granted' | 'denied' | 'default' | 'unsupported';
+export type LocalPushDeliveryChannel = 'BROWSER_PUSH' | 'IN_APP_FALLBACK';
+
+export interface ContractExpiryAlertItem {
+  cnes: string;
+  nome: string;
+  municipio: string;
+  statusPrestador: PrestadorStatus;
+  numeroContrato: string;
+  dataVencimentoIso: string;
+  daysRemaining: number;
+  expiryStatus: ContractExpiryStatus;
+  hasPdfSigned: boolean;
+}
+
+export interface ContractExpirySummary {
+  warningDays: number;
+  referenceDateIso: string;
+  expiredCount: number;
+  expiringWithin30Count: number;
+  alertCount: number;
+  regularCount: number;
+  alerts: ContractExpiryAlertItem[];
+  allEvaluated: ContractExpiryAlertItem[];
+}
+
+export interface LocalPushDispatchResult {
+  dispatched: boolean;
+  channel: LocalPushDeliveryChannel;
+  permission: LocalPushPermissionState;
+  title: string;
+  body: string;
+  timestamp: string;
+}
+
+export function formatIsoDateBR(isoDate?: string): string {
+  if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return 'Não definida';
+  const [yyyy, mm, dd] = isoDate.split('-');
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+export function hydrateMissingContractExpiryDates(
+  prestadores: PrestadorCNES[],
+  defaults: PrestadorCNES[]
+): PrestadorCNES[] {
+  const defaultByCnes = new Map<string, string>();
+  for (const d of defaults) {
+    if (d.dataVencimentoContrato && /^\d{4}-\d{2}-\d{2}$/.test(d.dataVencimentoContrato)) {
+      defaultByCnes.set(normalizeCnes7(d.cnes), d.dataVencimentoContrato);
+    }
+  }
+  return prestadores.map((p) => {
+    if (p.dataVencimentoContrato && /^\d{4}-\d{2}-\d{2}$/.test(p.dataVencimentoContrato)) {
+      return p;
+    }
+    const fallbackDate = defaultByCnes.get(normalizeCnes7(p.cnes));
+    if (!fallbackDate) return p;
+    return { ...p, dataVencimentoContrato: fallbackDate };
+  });
+}
+
+export function computeRenewedContractDateIso(
+  currentIso: string | undefined,
+  addMonths = 12,
+  referenceDateIso?: string
+): string {
+  const refIso =
+    referenceDateIso && /^\d{4}-\d{2}-\d{2}$/.test(referenceDateIso)
+      ? referenceDateIso
+      : new Date().toISOString().slice(0, 10);
+  const baseIso =
+    currentIso && /^\d{4}-\d{2}-\d{2}$/.test(currentIso) && currentIso > refIso
+      ? currentIso
+      : refIso;
+  const [y, m, d] = baseIso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1 + addMonths, d || 1));
+  return dt.toISOString().slice(0, 10);
+}
+
+export function evaluateExpiringContracts(
+  prestadores: PrestadorCNES[],
+  options?: { warningDays?: number; referenceDateIso?: string }
+): ContractExpirySummary {
+  const warningDays = Math.max(1, Math.round(options?.warningDays ?? 30));
+  const referenceDateIso =
+    options?.referenceDateIso && /^\d{4}-\d{2}-\d{2}$/.test(options.referenceDateIso)
+      ? options.referenceDateIso
+      : new Date().toISOString().slice(0, 10);
+  const refMs = parseIsoDayUTC(referenceDateIso);
+
+  const allEvaluated: ContractExpiryAlertItem[] = [];
+
+  for (const p of prestadores) {
+    const inLegalPipeline =
+      p.status === 'CREDENCIADO' ||
+      p.status === 'AGUARDANDO_JURIDICO' ||
+      Boolean(p.contratoAssinadoPdf);
+    if (!inLegalPipeline) continue;
+    if (!p.dataVencimentoContrato || !/^\d{4}-\d{2}-\d{2}$/.test(p.dataVencimentoContrato)) {
+      continue;
+    }
+
+    const expiryMs = parseIsoDayUTC(p.dataVencimentoContrato);
+    const daysRemaining = Math.round((expiryMs - refMs) / 86400000);
+
+    let expiryStatus: ContractExpiryStatus;
+    if (daysRemaining < 0) {
+      expiryStatus = 'VENCIDO';
+    } else if (daysRemaining <= warningDays) {
+      expiryStatus = 'VENCENDO_30D';
+    } else {
+      expiryStatus = 'REGULAR';
+    }
+
+    allEvaluated.push({
+      cnes: normalizeCnes7(p.cnes) || p.cnes,
+      nome: p.nome,
+      municipio: p.municipio,
+      statusPrestador: p.status,
+      numeroContrato: p.numeroContrato || `CT-OCI-2026/${p.cnes.slice(-4)}`,
+      dataVencimentoIso: p.dataVencimentoContrato,
+      daysRemaining,
+      expiryStatus,
+      hasPdfSigned: Boolean(p.contratoAssinadoPdf),
+    });
+  }
+
+  allEvaluated.sort((a, b) => a.daysRemaining - b.daysRemaining || a.nome.localeCompare(b.nome));
+
+  const alerts = allEvaluated.filter(
+    (item) => item.expiryStatus === 'VENCIDO' || item.expiryStatus === 'VENCENDO_30D'
+  );
+  const expiredCount = alerts.filter((item) => item.expiryStatus === 'VENCIDO').length;
+  const expiringWithin30Count = alerts.filter(
+    (item) => item.expiryStatus === 'VENCENDO_30D'
+  ).length;
+  const regularCount = allEvaluated.filter((item) => item.expiryStatus === 'REGULAR').length;
+
+  return {
+    warningDays,
+    referenceDateIso,
+    expiredCount,
+    expiringWithin30Count,
+    alertCount: alerts.length,
+    regularCount,
+    alerts,
+    allEvaluated,
+  };
+}
+
+export function getLocalPushPermissionStatus(): LocalPushPermissionState {
+  if (typeof window === 'undefined' || typeof window.Notification === 'undefined') {
+    return 'unsupported';
+  }
+  const perm = window.Notification.permission;
+  if (perm === 'granted' || perm === 'denied' || perm === 'default') {
+    return perm;
+  }
+  return 'unsupported';
+}
+
+export async function requestLocalPushPermission(): Promise<LocalPushPermissionState> {
+  if (typeof window === 'undefined' || typeof window.Notification === 'undefined') {
+    return 'unsupported';
+  }
+  try {
+    const result = await window.Notification.requestPermission();
+    if (result === 'granted' || result === 'denied' || result === 'default') {
+      return result;
+    }
+    return 'unsupported';
+  } catch {
+    return getLocalPushPermissionStatus();
+  }
+}
+
+export function dispatchLocalContractPushNotification(
+  summary: ContractExpirySummary,
+  options?: { onClickFocus?: () => void }
+): LocalPushDispatchResult {
+  const permission = getLocalPushPermissionStatus();
+  const timestamp = new Date().toLocaleTimeString('pt-BR');
+
+  if (summary.alertCount === 0) {
+    return {
+      dispatched: false,
+      channel: permission === 'granted' ? 'BROWSER_PUSH' : 'IN_APP_FALLBACK',
+      permission,
+      title: 'CIMES 360 — Vigência Contratual Regular',
+      body: `Nenhum prestador com contrato vencendo nos próximos ${summary.warningDays} dias.`,
+      timestamp,
+    };
+  }
+
+  const topItems = summary.alerts.slice(0, 2);
+  const detailLines = topItems.map((item) =>
+    item.daysRemaining < 0
+      ? `${item.nome} (${item.numeroContrato}): vencido há ${Math.abs(item.daysRemaining)} dia(s)`
+      : item.daysRemaining === 0
+      ? `${item.nome} (${item.numeroContrato}): vence hoje`
+      : `${item.nome} (${item.numeroContrato}): vence em ${item.daysRemaining} dia(s)`
+  );
+  const extraCount = summary.alertCount - topItems.length;
+  const title =
+    summary.expiredCount > 0
+      ? `CIMES 360 — ${summary.alertCount} Contrato(s) Vencido(s) ou ≤ ${summary.warningDays} dias`
+      : `CIMES 360 — ${summary.alertCount} Contrato(s) Vencendo em ≤ ${summary.warningDays} dias`;
+  const body =
+    detailLines.join(' · ') +
+    (extraCount > 0 ? ` (+${extraCount} prestador(es) em Credenciamento Legal)` : '');
+
+  if (
+    permission === 'granted' &&
+    typeof window !== 'undefined' &&
+    typeof window.Notification !== 'undefined'
+  ) {
+    try {
+      const notification = new window.Notification(title, {
+        body,
+        tag: 'cimes-contract-expiry-30d',
+      });
+      notification.onclick = () => {
+        try {
+          window.focus();
+        } catch {
+          // ignore iframe focus restriction
+        }
+        options?.onClickFocus?.();
+        notification.close();
+      };
+      return {
+        dispatched: true,
+        channel: 'BROWSER_PUSH',
+        permission,
+        title,
+        body,
+        timestamp,
+      };
+    } catch {
+      // Fallback safely to in-app local push notification
+    }
+  }
+
+  return {
+    dispatched: true,
+    channel: 'IN_APP_FALLBACK',
+    permission,
+    title,
+    body,
+    timestamp,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* EXPORTAÇÃO AVANÇADA DE LOGS DE AUDITORIA & ASSINATURA DIGITAL SIMULADA     */
+/* -------------------------------------------------------------------------- */
+
+export type AuditActionCategory =
+  | 'HOMOLOGACAO'
+  | 'SYNC'
+  | 'CONTRATO'
+  | 'APAC_SIA'
+  | 'FINANCEIRO'
+  | 'LGPD'
+  | 'OPERACIONAL';
+
+export interface AuditActionTypeOption {
+  value: AuditActionCategory;
+  label: string;
+}
+
+export const AUDIT_ACTION_TYPE_OPTIONS: AuditActionTypeOption[] = [
+  { value: 'HOMOLOGACAO', label: 'HOMOLOGACAO · Homologação & Credenciamento' },
+  { value: 'SYNC', label: 'SYNC · Sincronização Cloud / Sheets / Drive' },
+  { value: 'CONTRATO', label: 'CONTRATO · Contratos & Vigência (≤ 30d)' },
+  { value: 'APAC_SIA', label: 'APAC_SIA · Faturamento APAC & Lote SIA' },
+  { value: 'FINANCEIRO', label: 'FINANCEIRO · Caixa FNS & Repasse 70/30' },
+  { value: 'LGPD', label: 'LGPD · Conformidade, QA & Relatórios' },
+  { value: 'OPERACIONAL', label: 'OPERACIONAL · Esteira Lean, APS & Portais' },
+];
+
+export interface AuditLogFilterOptions {
+  usuario?: string;
+  actionType?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  searchText?: string;
+}
+
+export interface ResolvedAuditLogEntry extends AuditLogEntry {
+  usuarioResolvido: string;
+  dataIso: string;
+  categoriaAcao: AuditActionCategory;
+}
+
+export interface SimulatedDigitalSignatureMetadata {
+  signerName: string;
+  signerRole: string;
+  certificateAuthority: string;
+  certificateSerial: string;
+  signedAtIso: string;
+  signedAtBr: string;
+  algorithm: string;
+  documentHash64: string;
+  signatureBlockHex: string;
+  verificationCode: string;
+  simulatedNotice: string;
+}
+
+export function parseAuditLogDateIso(ts: string): string {
+  const clean = String(ts || '').trim();
+  if (!clean) return '';
+
+  // Format: YYYY-MM-DD...
+  const isoMatch = clean.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  }
+
+  // Format: DD/MM/YYYY...
+  const brMatch = clean.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (brMatch) {
+    return `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}`;
+  }
+
+  const parsed = new Date(clean);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toISOString().slice(0, 10);
+  }
+  return '';
+}
+
+export function resolveAuditLogUser(entry: AuditLogEntry): string {
+  if (entry.usuario && entry.usuario.trim()) {
+    return entry.usuario.trim();
+  }
+  const ev = String(entry.evento || '').toUpperCase();
+  const det = String(entry.detalhe || '').toUpperCase();
+
+  if (
+    ev.includes('HOMOLOGACAO') ||
+    ev.includes('JURIDIC') ||
+    ev.includes('CONTRATO') ||
+    ev.includes('CREDENCIAMENTO') ||
+    ev.includes('VIGENCIA')
+  ) {
+    return 'Setor Jurídico CIMES';
+  }
+  if (
+    ev.includes('SYNC') ||
+    ev.includes('WORKSPACE') ||
+    ev.includes('DRIVE') ||
+    ev.includes('SHEETS')
+  ) {
+    return 'Motor de Sincronização CIMES';
+  }
+  if (
+    ev.includes('CONCILIACAO') ||
+    ev.includes('FNS') ||
+    ev.includes('PGTO') ||
+    ev.includes('PAGAMENTO') ||
+    ev.includes('70') ||
+    ev.includes('30')
+  ) {
+    return 'Tesouraria FNS / CIMES';
+  }
+  if (ev.includes('CLINICA') || det.includes('PORTAL DA CLÍNICA')) {
+    return 'Prestador Credenciado (CNES)';
+  }
+  if (ev.includes('PACIENTE_PORTAL') || det.includes('PORTAL DO PACIENTE')) {
+    return 'Portal do Beneficiário SUS';
+  }
+  if (ev.includes('MUNICIPIO') || ev.includes('APS_SOLICITACAO')) {
+    return 'Município Solicitante (APS)';
+  }
+  return 'Operador Central CIMES';
+}
+
+export function classifyAuditActionType(evento: string): AuditActionCategory {
+  const ev = String(evento || '').toUpperCase();
+
+  if (ev.includes('HOMOLOGACAO') || ev.includes('CREDENCIAMENTO') || ev.includes('SUSPENSAO')) {
+    return 'HOMOLOGACAO';
+  }
+  if (
+    ev.includes('SYNC') ||
+    ev.includes('WORKSPACE') ||
+    ev.includes('DRIVE') ||
+    ev.includes('SHEETS') ||
+    ev.includes('NUVEM')
+  ) {
+    return 'SYNC';
+  }
+  if (ev.includes('CONTRATO') || ev.includes('VIGENCIA') || ev.includes('PUSH_CONTRATO')) {
+    return 'CONTRATO';
+  }
+  if (ev.includes('APAC') || ev.includes('SIA') || ev.includes('GLOSA')) {
+    return 'APAC_SIA';
+  }
+  if (
+    ev.includes('FNS') ||
+    ev.includes('CONCILIACAO') ||
+    ev.includes('PAGAMENTO') ||
+    ev.includes('PGTO') ||
+    ev.includes('TESOURARIA') ||
+    ev.includes('70') ||
+    ev.includes('30')
+  ) {
+    return 'FINANCEIRO';
+  }
+  if (
+    ev.includes('LGPD') ||
+    ev.includes('AUDITORIA') ||
+    ev.includes('QA') ||
+    ev.includes('EXPORTACAO')
+  ) {
+    return 'LGPD';
+  }
+  return 'OPERACIONAL';
+}
+
+export function resolveAuditLogs(logs: AuditLogEntry[]): ResolvedAuditLogEntry[] {
+  return logs.map((entry) => ({
+    ...entry,
+    usuarioResolvido: resolveAuditLogUser(entry),
+    dataIso: parseAuditLogDateIso(entry.ts),
+    categoriaAcao: classifyAuditActionType(entry.evento),
+  }));
+}
+
+export function filterAuditLogs(
+  logs: AuditLogEntry[],
+  filters: AuditLogFilterOptions = {}
+): ResolvedAuditLogEntry[] {
+  const resolved = resolveAuditLogs(logs);
+  const userFilter = String(filters.usuario || '').trim();
+  const actionFilter = String(filters.actionType || '').trim().toUpperCase();
+  const dateFrom = String(filters.dateFrom || '').trim();
+  const dateTo = String(filters.dateTo || '').trim();
+  const search = String(filters.searchText || '').trim().toLowerCase();
+
+  return resolved.filter((item) => {
+    if (userFilter && userFilter !== 'TODOS') {
+      if (item.usuarioResolvido.toLowerCase() !== userFilter.toLowerCase()) {
+        if (!item.usuarioResolvido.toLowerCase().includes(userFilter.toLowerCase())) {
+          return false;
+        }
+      }
+    }
+
+    if (actionFilter && actionFilter !== 'TODOS') {
+      const evUpper = item.evento.toUpperCase();
+      const catUpper = item.categoriaAcao.toUpperCase();
+      if (catUpper !== actionFilter && !evUpper.includes(actionFilter)) {
+        return false;
+      }
+    }
+
+    if (dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) {
+      if (!item.dataIso || item.dataIso < dateFrom) return false;
+    }
+
+    if (dateTo && /^\d{4}-\d{2}-\d{2}$/.test(dateTo)) {
+      if (!item.dataIso || item.dataIso > dateTo) return false;
+    }
+
+    if (search) {
+      const hay = `${item.ts} ${item.evento} ${item.usuarioResolvido} ${item.categoriaAcao} ${item.detalhe}`.toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+
+    return true;
+  });
+}
+
+export function buildSimulatedDigitalSignature(
+  entries: ResolvedAuditLogEntry[],
+  filters: AuditLogFilterOptions,
+  signer?: { name?: string; role?: string; signedAtIso?: string }
+): SimulatedDigitalSignatureMetadata {
+  const signerName = (signer?.name || 'Operador Central CIMES').trim() || 'Operador Central CIMES';
+  const signerRole =
+    (signer?.role || 'Gestão & Governança LGPD — Consórcio CIMES (Salinas/MG)').trim();
+  const signedAtDate = signer?.signedAtIso ? new Date(signer.signedAtIso) : new Date();
+  const signedAtIso = Number.isNaN(signedAtDate.getTime())
+    ? new Date().toISOString()
+    : signedAtDate.toISOString();
+  const signedAtBr = signedAtDate.toLocaleString('pt-BR');
+
+  const canonicalPayload = JSON.stringify({
+    signerName,
+    signerRole,
+    filters: {
+      usuario: filters.usuario || 'TODOS',
+      actionType: filters.actionType || 'TODOS',
+      dateFrom: filters.dateFrom || '',
+      dateTo: filters.dateTo || '',
+      searchText: filters.searchText || '',
+    },
+    entries: entries.map((e) => ({
+      ts: e.ts,
+      usuario: e.usuarioResolvido,
+      categoria: e.categoriaAcao,
+      evento: e.evento,
+      detalhe: e.detalhe,
+    })),
+  });
+
+  const documentHash64 = computeSyncAuditHash64(canonicalPayload);
+  const sigPart1 = computeSyncAuditHash64(`PADES-SIM-A|${documentHash64}|${signerName}`);
+  const sigPart2 = computeSyncAuditHash64(`PADES-SIM-B|${sigPart1}|${signedAtIso}`);
+  const signatureBlockHex = `${sigPart1}${sigPart2}`;
+  const serialRaw = computeSyncAuditHash64(`CERT-SERIAL|${signerName}|CIMES-SALINAS-MG`).slice(0, 16);
+  const certificateSerial = `${serialRaw.slice(0, 4)}-${serialRaw.slice(4, 8)}-${serialRaw.slice(8, 12)}-${serialRaw.slice(12, 16)}`;
+  const verificationCode = `CIMES-SIG-${documentHash64.slice(0, 4)}-${documentHash64.slice(4, 8)}-${sigPart1.slice(0, 4)}`;
+
+  return {
+    signerName,
+    signerRole,
+    certificateAuthority: 'AC-CIMES Institucional (ICP-Brasil / Gov.br — Simulação Operacional)',
+    certificateSerial,
+    signedAtIso,
+    signedAtBr,
+    algorithm: 'SHA-256 + RSA-2048 PAdES-BES (Simulado)',
+    documentHash64,
+    signatureBlockHex,
+    verificationCode,
+    simulatedNotice:
+      'Assinatura digital simulada gerada pelo motor de governança CIMES Conecta 360 (Lei nº 14.063/2020) para validação de integridade, rastreabilidade e auditoria interna.',
+  };
+}
+
+export function exportFilteredAuditLogsPDF(
+  logs: AuditLogEntry[],
+  filters: AuditLogFilterOptions = {},
+  signer?: { name?: string; role?: string }
+): {
+  fileName: string;
+  exportedCount: number;
+  signature: SimulatedDigitalSignatureMetadata;
+} {
+  const filtered = filterAuditLogs(logs, filters);
+  const signature = buildSimulatedDigitalSignature(filtered, filters, signer);
+
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+
+  // Institutional Navy Header
+  doc.setFillColor(10, 25, 47);
+  doc.rect(12, 10, 186, 24, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(11);
+  doc.setFont('helvetica', 'bold');
+  doc.text('CIMES CONECTA 360 • EXTRATO DE LOGS DE AUDITORIA (ASSINADO)', 16, 18);
+  doc.setFontSize(8);
+  doc.setTextColor(251, 191, 36);
+  doc.text(
+    `TRILHA IMUTÁVEL LGPD (LEI Nº 13.709/2018) • VERIFICAÇÃO: ${signature.verificationCode}`,
+    16,
+    24
+  );
+  doc.setTextColor(203, 213, 225);
+  doc.setFont('helvetica', 'normal');
+  doc.text(
+    `Emitido em ${signature.signedAtBr} • Total exportado: ${filtered.length} evento(s) de ${logs.length} registrado(s)`,
+    16,
+    30
+  );
+
+  // Applied Filters Box
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(203, 213, 225);
+  doc.roundedRect(12, 38, 186, 20, 2, 2, 'FD');
+  doc.setTextColor(15, 23, 42);
+  doc.setFontSize(8);
+  doc.setFont('helvetica', 'bold');
+  doc.text('PARÂMETROS & FILTROS APLICADOS NA EXTRAÇÃO', 16, 44);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.5);
+  const usuarioLabel = filters.usuario && filters.usuario !== 'TODOS' ? filters.usuario : 'Todos os usuários/atores';
+  const acaoLabel = filters.actionType && filters.actionType !== 'TODOS' ? filters.actionType : 'Todos os tipos de ação';
+  const periodoLabel =
+    filters.dateFrom || filters.dateTo
+      ? `${filters.dateFrom ? formatIsoDateBR(filters.dateFrom) : 'Início'} até ${
+          filters.dateTo ? formatIsoDateBR(filters.dateTo) : 'Atual'
+        }`
+      : 'Todo o período registrado';
+  const buscaLabel = filters.searchText?.trim() ? `"${filters.searchText.trim()}"` : 'Nenhuma';
+
+  doc.text(`Usuário / Ator: ${usuarioLabel}   |   Tipo de Ação: ${acaoLabel}`, 16, 49.5);
+  doc.text(`Período: ${periodoLabel}   |   Busca textual: ${buscaLabel}`, 16, 54.5);
+
+  // Audit Table
+  const tableRows =
+    filtered.length > 0
+      ? filtered.map((entry) => [
+          entry.ts,
+          entry.usuarioResolvido,
+          `${entry.categoriaAcao}\n${entry.evento}`,
+          entry.detalhe,
+        ])
+      : [['-', '-', 'SEM_REGISTROS', 'Nenhum evento encontrado para os filtros aplicados.']];
+
+  autoTable(doc, {
+    startY: 63,
+    head: [['Data / Hora', 'Usuário / Ator', 'Ação / Evento', 'Detalhamento Auditado']],
+    body: tableRows,
+    theme: 'striped',
+    headStyles: { fillColor: [10, 25, 47], fontSize: 7.5, textColor: [255, 255, 255] },
+    bodyStyles: { fontSize: 7, cellPadding: 2.2, textColor: [30, 41, 59] },
+    columnStyles: {
+      0: { cellWidth: 28, font: 'courier' },
+      1: { cellWidth: 34, fontStyle: 'bold' },
+      2: { cellWidth: 44, font: 'courier', fontSize: 6.5 },
+      3: { cellWidth: 80 },
+    },
+    margin: { left: 12, right: 12 },
+  });
+
+  const lastY =
+    (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ?? 120;
+  let sigY = lastY + 8;
+  if (sigY > 220) {
+    doc.addPage();
+    sigY = 20;
+  }
+
+  // Simulated Digital Signature Official Block
+  doc.setFillColor(240, 253, 244);
+  doc.setDrawColor(16, 185, 129);
+  doc.setLineWidth(0.5);
+  doc.roundedRect(12, sigY, 186, 54, 2.5, 2.5, 'FD');
+
+  doc.setFillColor(4, 120, 87);
+  doc.rect(12, sigY, 186, 8, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(8.5);
+  doc.setFont('helvetica', 'bold');
+  doc.text('ASSINATURA DIGITAL SIMULADA • CERTIFICADO INSTITUCIONAL CIMES', 16, sigY + 5.4);
+
+  doc.setTextColor(15, 23, 42);
+  doc.setFontSize(7.5);
+  doc.setFont('helvetica', 'bold');
+  doc.text(`Signatário:`, 16, sigY + 14);
+  doc.setFont('helvetica', 'normal');
+  doc.text(`${signature.signerName} — ${signature.signerRole}`, 38, sigY + 14);
+
+  doc.setFont('helvetica', 'bold');
+  doc.text(`Autoridade:`, 16, sigY + 19.5);
+  doc.setFont('helvetica', 'normal');
+  doc.text(signature.certificateAuthority, 38, sigY + 19.5);
+
+  doc.setFont('helvetica', 'bold');
+  doc.text(`Certificado Nº:`, 16, sigY + 25);
+  doc.setFont('courier', 'bold');
+  doc.text(signature.certificateSerial, 38, sigY + 25);
+
+  doc.setFont('helvetica', 'bold');
+  doc.text(`Carimbo Tempo:`, 108, sigY + 25);
+  doc.setFont('courier', 'normal');
+  doc.text(signature.signedAtBr, 134, sigY + 25);
+
+  doc.setFont('helvetica', 'bold');
+  doc.text(`Algoritmo:`, 16, sigY + 30.5);
+  doc.setFont('helvetica', 'normal');
+  doc.text(signature.algorithm, 38, sigY + 30.5);
+
+  doc.setFont('helvetica', 'bold');
+  doc.text(`Cód. Verificação:`, 108, sigY + 30.5);
+  doc.setFont('courier', 'bold');
+  doc.setTextColor(4, 120, 87);
+  doc.text(signature.verificationCode, 134, sigY + 30.5);
+
+  doc.setTextColor(15, 23, 42);
+  doc.setFont('helvetica', 'bold');
+  doc.text(`Hash SHA-256:`, 16, sigY + 36);
+  doc.setFont('courier', 'normal');
+  doc.setFontSize(6.5);
+  doc.text(signature.documentHash64, 38, sigY + 36);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.text(`Assinatura Hex:`, 16, sigY + 41.5);
+  doc.setFont('courier', 'normal');
+  doc.setFontSize(6);
+  doc.text(signature.signatureBlockHex.slice(0, 96), 38, sigY + 41.5);
+
+  doc.setTextColor(71, 85, 105);
+  doc.setFont('helvetica', 'italic');
+  doc.setFontSize(6.5);
+  doc.text(signature.simulatedNotice, 16, sigY + 49, { maxWidth: 178 });
+
+  const dateTag = new Date().toISOString().slice(0, 10);
+  const actionSuffix =
+    filters.actionType && filters.actionType !== 'TODOS'
+      ? `_${filters.actionType.replace(/[^A-Z0-9_-]/gi, '').toUpperCase()}`
+      : '';
+  const fileName = `Auditoria_Logs_Assinado_CIMES${actionSuffix}_${dateTag}.pdf`;
+  doc.save(fileName);
+
+  return {
+    fileName,
+    exportedCount: filtered.length,
+    signature,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* DATA DE REVISÃO DE CONFORMIDADE LGPD & ALERTA > 90 DIAS (GESTÃO)           */
+/* -------------------------------------------------------------------------- */
+
+export type LgpdReviewStatus = 'EM_DIA' | 'PROXIMO_VENCIMENTO' | 'ATRASADO_90D' | 'SEM_REVISAO';
+
+export interface LgpdComplianceReviewEvaluation {
+  lastReviewDateIso: string | null;
+  lastReviewDateBr: string;
+  nextReviewDueIso: string | null;
+  nextReviewDueBr: string;
+  daysSinceLastReview: number | null;
+  daysUntilDue: number | null;
+  maxIntervalDays: number;
+  overdueDays: number;
+  isOverdue: boolean;
+  status: LgpdReviewStatus;
+  progressPct: number;
+}
+
+export function resolveLastLgpdReviewDateIso(
+  state: Pick<CimesState, 'lgpdLastReviewDateIso' | 'auditLogs'>
+): string | null {
+  if (
+    state.lgpdLastReviewDateIso &&
+    /^\d{4}-\d{2}-\d{2}$/.test(state.lgpdLastReviewDateIso.trim())
+  ) {
+    return state.lgpdLastReviewDateIso.trim();
+  }
+
+  const candidates: string[] = [];
+  for (const log of state.auditLogs || []) {
+    const ev = String(log.evento || '').toUpperCase();
+    if (
+      ev === 'EXPORTACAO_RELATORIO_CONFORMIDADE_LGPD' ||
+      ev === 'REVISAO_CONFORMIDADE_LGPD_CONCLUIDA'
+    ) {
+      const parsed = parseAuditLogDateIso(log.ts);
+      if (parsed && /^\d{4}-\d{2}-\d{2}$/.test(parsed)) {
+        candidates.push(parsed);
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort();
+  return candidates[candidates.length - 1];
+}
+
+export function evaluateLgpdComplianceReview(
+  state: Pick<CimesState, 'lgpdLastReviewDateIso' | 'auditLogs'>,
+  options?: { maxIntervalDays?: number; warningWindowDays?: number; referenceDateIso?: string }
+): LgpdComplianceReviewEvaluation {
+  const maxIntervalDays = Math.max(1, Math.round(options?.maxIntervalDays ?? 90));
+  const warningWindowDays = Math.max(1, Math.round(options?.warningWindowDays ?? 15));
+  const referenceDateIso =
+    options?.referenceDateIso && /^\d{4}-\d{2}-\d{2}$/.test(options.referenceDateIso)
+      ? options.referenceDateIso
+      : new Date().toISOString().slice(0, 10);
+
+  const lastReviewDateIso = resolveLastLgpdReviewDateIso(state);
+  if (!lastReviewDateIso) {
+    return {
+      lastReviewDateIso: null,
+      lastReviewDateBr: 'Nunca gerado',
+      nextReviewDueIso: null,
+      nextReviewDueBr: 'Imediata',
+      daysSinceLastReview: null,
+      daysUntilDue: null,
+      maxIntervalDays,
+      overdueDays: maxIntervalDays,
+      isOverdue: true,
+      status: 'SEM_REVISAO',
+      progressPct: 100,
+    };
+  }
+
+  const refMs = parseIsoDayUTC(referenceDateIso);
+  const lastMs = parseIsoDayUTC(lastReviewDateIso);
+  const daysSinceLastReview = Math.max(0, Math.round((refMs - lastMs) / 86400000));
+  const nextReviewDueIso = addDaysIsoUTC(lastReviewDateIso, maxIntervalDays);
+  const daysUntilDue = maxIntervalDays - daysSinceLastReview;
+  const overdueDays = Math.max(0, daysSinceLastReview - maxIntervalDays);
+  const isOverdue = daysSinceLastReview > maxIntervalDays;
+
+  let status: LgpdReviewStatus;
+  if (isOverdue) {
+    status = 'ATRASADO_90D';
+  } else if (daysUntilDue <= warningWindowDays) {
+    status = 'PROXIMO_VENCIMENTO';
+  } else {
+    status = 'EM_DIA';
+  }
+
+  const progressPct = Math.min(100, Math.round((daysSinceLastReview / maxIntervalDays) * 100));
+
+  return {
+    lastReviewDateIso,
+    lastReviewDateBr: formatIsoDateBR(lastReviewDateIso),
+    nextReviewDueIso,
+    nextReviewDueBr: formatIsoDateBR(nextReviewDueIso),
+    daysSinceLastReview,
+    daysUntilDue,
+    maxIntervalDays,
+    overdueDays,
+    isOverdue,
+    status,
+    progressPct,
+  };
+}
+
+export function dispatchLgpdReviewOverduePush(
+  review: LgpdComplianceReviewEvaluation,
+  options?: { onClickFocus?: () => void }
+): {
+  dispatched: boolean;
+  channel: LocalPushDeliveryChannel;
+  title: string;
+  body: string;
+} {
+  const permission = getLocalPushPermissionStatus();
+  const title = 'CIMES 360 — Revisão de Conformidade LGPD Vencida (> 90 dias)';
+  const body =
+    review.daysSinceLastReview !== null
+      ? `Último relatório de conformidade emitido em ${review.lastReviewDateBr} (${review.daysSinceLastReview} dias atrás · ${review.overdueDays} dia(s) acima do limite de ${review.maxIntervalDays} dias). Gere um novo arquivo na aba Governança LGPD.`
+      : `Nenhum Relatório de Conformidade LGPD foi emitido ainda. Gere o primeiro arquivo na aba Governança LGPD.`;
+
+  if (!review.isOverdue) {
+    return {
+      dispatched: false,
+      channel: permission === 'granted' ? 'BROWSER_PUSH' : 'IN_APP_FALLBACK',
+      title: 'CIMES 360 — Revisão de Conformidade LGPD em Dia',
+      body: `Última revisão em ${review.lastReviewDateBr}. Próxima revisão prevista para ${review.nextReviewDueBr}.`,
+    };
+  }
+
+  if (
+    permission === 'granted' &&
+    typeof window !== 'undefined' &&
+    typeof window.Notification !== 'undefined'
+  ) {
+    try {
+      const notification = new window.Notification(title, {
+        body,
+        tag: 'cimes-lgpd-review-90d',
+      });
+      notification.onclick = () => {
+        try {
+          window.focus();
+        } catch {
+          // ignore iframe focus restriction
+        }
+        options?.onClickFocus?.();
+        notification.close();
+      };
+      return { dispatched: true, channel: 'BROWSER_PUSH', title, body };
+    } catch {
+      // Fallback safely to in-app management alert
+    }
+  }
+
+  return { dispatched: true, channel: 'IN_APP_FALLBACK', title, body };
+}
+
+/* -------------------------------------------------------------------------- */
+/* ALOCAÇÃO INTELIGENTE DE JORNADAS POR PRESTADOR CNES (IA + GEO + LAUDO)     */
+/* -------------------------------------------------------------------------- */
+
+const CIMES_MUNICIPIO_COORDS: Record<string, { lat: number; lng: number }> = {
+  salinas: { lat: -16.1714, lng: -42.2903 },
+  taiobeiras: { lat: -15.8078, lng: -42.2331 },
+  'rio pardo de minas': { lat: -15.61, lng: -42.5403 },
+  rubelita: { lat: -16.3958, lng: -42.2647 },
+  novorizonte: { lat: -16.0172, lng: -42.4086 },
+  'fruta de leite': { lat: -16.1264, lng: -42.5297 },
+  'padre carvalho': { lat: -16.3608, lng: -42.5175 },
+  indaiabira: { lat: -15.4944, lng: -42.1986 },
+  'santa cruz de salinas': { lat: -16.0981, lng: -41.7458 },
+  berizal: { lat: -15.6131, lng: -41.7469 },
+  montezuma: { lat: -15.1714, lng: -42.4956 },
+  'sao joao do paraiso': { lat: -15.3136, lng: -42.0144 },
+  'vargem grande do rio pardo': { lat: -15.4119, lng: -42.3694 },
+  verdelandia: { lat: -15.5247, lng: -43.6119 },
+};
+
+function normalizeGeoKey(name?: string): string {
+  return String(name || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\/mg$/i, '')
+    .trim();
+}
+
+export function computeMunicipalityDistanceKm(municipioA: string, municipioB: string): number {
+  const keyA = normalizeGeoKey(municipioA);
+  const keyB = normalizeGeoKey(municipioB);
+  if (!keyA || !keyB) return 45;
+  if (keyA === keyB) return 0;
+
+  const coordA = CIMES_MUNICIPIO_COORDS[keyA] || CIMES_MUNICIPIO_COORDS.salinas;
+  const coordB = CIMES_MUNICIPIO_COORDS[keyB] || CIMES_MUNICIPIO_COORDS.salinas;
+  const R = 6371;
+  const dLat = ((coordB.lat - coordA.lat) * Math.PI) / 180;
+  const dLng = ((coordB.lng - coordA.lng) * Math.PI) / 180;
+  const lat1 = (coordA.lat * Math.PI) / 180;
+  const lat2 = (coordB.lat * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
+  const straightKm = 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  // Road factor (~1.22x straight-line distance in Norte de Minas)
+  return Math.max(1, Math.round(straightKm * 1.22));
+}
+
+export type AiAllocationTargetSource = 'FILA_MUNICIPAL' | 'JORNADA_ABERTA';
+
+export interface AiAllocationTargetItem {
+  id: string;
+  source: AiAllocationTargetSource;
+  pacienteMascarado: string;
+  municipio: string;
+  ociCode: string;
+  ociArea: string;
+  prioridade: 'ALTA' | 'MEDIA' | 'ROTINA';
+  currentCnes?: string;
+  diasEsperaOuRestantes: number;
+  prazoTotal: number;
+}
+
+export interface ProviderAllocationCandidateMetric {
+  cnes: string;
+  nome: string;
+  municipio: string;
+  horarioInicio: string;
+  horarioFim: string;
+  capacidade: number;
+  slotsLivres: number;
+  ocupacaoPct: number;
+  wipAberto: number;
+  avgLaudoDays: number;
+  laudoSampleCount: number;
+  distanceKm: number;
+  estimatedWaitDays: number;
+  compositeScore: number;
+}
+
+export interface AiProviderAllocationRequestContext {
+  target: AiAllocationTargetItem;
+  candidates: ProviderAllocationCandidateMetric[];
+  excludedZeroSlotCount: number;
+  suggestedScheduleDate: string;
+  suggestedScheduleTime: string;
+}
+
+export interface AiProviderAllocationRecommendation {
+  recommendedCnes: string;
+  recommendedProviderName: string;
+  estimatedWaitReductionDays: number;
+  executiveSummary: string;
+  occupancyFactor: string;
+  laudoSpeedFactor: string;
+  proximityFactor: string;
+  alternativeCnes?: string;
+  alternativeNote?: string;
+  modelUsed: string;
+  generatedAt: string;
+}
+
+export function listAllocatableTargets(state: CimesState): AiAllocationTargetItem[] {
+  const ociByCode = new Map(state.ociCatalog.map((o) => [o.code, o]));
+  const items: AiAllocationTargetItem[] = [];
+
+  for (const f of state.filaMunicipal) {
+    const oci = ociByCode.get(f.ociCode);
+    const diff = getDaysDiffFromToday(f.dataSolicitacao);
+    const waitDays = diff !== null ? Math.max(0, -diff) : 0;
+    items.push({
+      id: f.id,
+      source: 'FILA_MUNICIPAL',
+      pacienteMascarado: maskNameLGPD(f.paciente),
+      municipio: f.municipio,
+      ociCode: f.ociCode,
+      ociArea: oci?.area || 'Especializada',
+      prioridade: f.prioridadeClinica,
+      diasEsperaOuRestantes: waitDays,
+      prazoTotal: oci?.prazo || 60,
+    });
+  }
+
+  for (const j of state.jornadas) {
+    if (j.laudoEntregue) continue;
+    const oci = ociByCode.get(j.ociCode);
+    items.push({
+      id: j.id,
+      source: 'JORNADA_ABERTA',
+      pacienteMascarado: maskNameLGPD(j.paciente),
+      municipio: j.municipio,
+      ociCode: j.ociCode,
+      ociArea: oci?.area || 'Especializada',
+      prioridade: j.diasRestantes <= 10 ? 'ALTA' : j.diasRestantes <= 25 ? 'MEDIA' : 'ROTINA',
+      currentCnes: normalizeCnes7(j.cnes) || j.cnes,
+      diasEsperaOuRestantes: j.diasRestantes,
+      prazoTotal: j.prazoTotal || oci?.prazo || 60,
+    });
+  }
+
+  const prioWeight = { ALTA: 0, MEDIA: 1, ROTINA: 2 };
+  items.sort((a, b) => {
+    if (a.source !== b.source) return a.source === 'FILA_MUNICIPAL' ? -1 : 1;
+    return prioWeight[a.prioridade] - prioWeight[b.prioridade];
+  });
+
+  return items;
+}
+
+export function buildAiProviderAllocationContext(
+  state: CimesState,
+  targetId: string,
+  source: AiAllocationTargetSource
+): AiProviderAllocationRequestContext | null {
+  const allTargets = listAllocatableTargets(state);
+  const target = allTargets.find((t) => t.id === targetId && t.source === source);
+  if (!target) return null;
+
+  const eligibleProviders = state.prestadores.filter(
+    (p) => p.status === 'CREDENCIADO' && Number(p.slotsLivres || 0) > 0
+  );
+  const excludedZeroSlotCount = state.prestadores.filter(
+    (p) => p.status === 'CREDENCIADO' && Number(p.slotsLivres || 0) <= 0
+  ).length;
+
+  // Compute historical average laudo delivery time per CNES
+  const laudoStatsByCnes = new Map<string, { sum: number; count: number }>();
+  for (const j of state.jornadas) {
+    if (!j.laudoEntregue || !j.laudoData || !j.dataAgendada) continue;
+    const cnesKey = normalizeCnes7(j.cnes);
+    const startMs = parseIsoDayUTC(j.dataAgendada);
+    const endMs = parseIsoDayUTC(j.laudoData);
+    const diffDays = Math.max(0.5, Math.round(((endMs - startMs) / 86400000) * 10) / 10);
+    const prev = laudoStatsByCnes.get(cnesKey) || { sum: 0, count: 0 };
+    laudoStatsByCnes.set(cnesKey, { sum: prev.sum + diffDays, count: prev.count + 1 });
+  }
+
+  const allGlobalCount = [...laudoStatsByCnes.values()].reduce((acc, x) => acc + x.count, 0);
+  const allGlobalSum = [...laudoStatsByCnes.values()].reduce((acc, x) => acc + x.sum, 0);
+  const networkBaselineLaudoDays =
+    allGlobalCount > 0 ? Number((allGlobalSum / allGlobalCount).toFixed(1)) : 3.0;
+
+  const candidates: ProviderAllocationCandidateMetric[] = eligibleProviders.map((p) => {
+    const cnesKey = normalizeCnes7(p.cnes);
+    const cap = Math.max(1, Number(p.capacidade || 30));
+    const free = Math.max(0, Number(p.slotsLivres || 0));
+    const ocupacaoPct = Math.min(100, Math.max(0, Math.round(((cap - free) / cap) * 100)));
+    const wipAberto = state.jornadas.filter(
+      (j) => normalizeCnes7(j.cnes) === cnesKey && !j.laudoEntregue
+    ).length;
+
+    const laudoStat = laudoStatsByCnes.get(cnesKey);
+    const avgLaudoDays =
+      laudoStat && laudoStat.count > 0
+        ? Number((laudoStat.sum / laudoStat.count).toFixed(1))
+        : networkBaselineLaudoDays;
+    const laudoSampleCount = laudoStat?.count || 0;
+
+    const distanceKm = computeMunicipalityDistanceKm(target.municipio, p.municipio);
+    const occupancyWaitDays = Math.round((ocupacaoPct / 100) * 6 + wipAberto * 0.6);
+    const estimatedWaitDays = Math.max(1, Math.round(occupancyWaitDays + avgLaudoDays));
+
+    // Composite benchmark score (0-100): Free slots/occupancy (40%), Laudo speed (35%), Proximity (25%)
+    const occupancyScore = Math.max(0, 100 - ocupacaoPct);
+    const laudoScore = Math.max(0, Math.min(100, Math.round(100 - avgLaudoDays * 12)));
+    const proximityScore = Math.max(0, Math.min(100, Math.round(100 - distanceKm * 0.75)));
+    const compositeScore = Math.round(
+      occupancyScore * 0.4 + laudoScore * 0.35 + proximityScore * 0.25
+    );
+
+    return {
+      cnes: cnesKey || p.cnes,
+      nome: p.nome,
+      municipio: p.municipio,
+      horarioInicio: p.horarioInicio || '07:00',
+      horarioFim: p.horarioFim || '18:00',
+      capacidade: cap,
+      slotsLivres: free,
+      ocupacaoPct,
+      wipAberto,
+      avgLaudoDays,
+      laudoSampleCount,
+      distanceKm,
+      estimatedWaitDays,
+      compositeScore,
+    };
+  });
+
+  candidates.sort(
+    (a, b) =>
+      b.compositeScore - a.compositeScore ||
+      a.estimatedWaitDays - b.estimatedWaitDays ||
+      a.distanceKm - b.distanceKm
+  );
+
+  // Next business day + 3 days as default scheduling date when allocating from queue
+  const dt = new Date();
+  dt.setDate(dt.getDate() + 3);
+  while (dt.getDay() === 0 || dt.getDay() === 6) {
+    dt.setDate(dt.getDate() + 1);
+  }
+  const suggestedScheduleDate = dt.toISOString().slice(0, 10);
+  const suggestedScheduleTime = '08:30';
+
+  return {
+    target,
+    candidates,
+    excludedZeroSlotCount,
+    suggestedScheduleDate,
+    suggestedScheduleTime,
+  };
+}
+
+
+
+
+
 
 
 

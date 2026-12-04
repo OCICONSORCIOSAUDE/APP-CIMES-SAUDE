@@ -56,8 +56,13 @@ import {
   buildWhatsAppClinicMessage,
   buildWhatsAppFinanceMessage,
   buildWhatsAppPatientMessage,
+  computeRenewedContractDateIso,
   createPrestadorEntry,
+  dispatchLgpdReviewOverduePush,
+  dispatchLocalContractPushNotification,
   evaluateAllReminders,
+  evaluateExpiringContracts,
+  evaluateLgpdComplianceReview,
   exportControleJuridicoCSV,
   exportDatabaseLgpdArchitecturePDF,
   exportLgpdComplianceReportPDF,
@@ -65,19 +70,26 @@ import {
   exportMagneticAPACFile,
   exportRelatorioGerencial7030CSV,
   formatBRL,
+  formatIsoDateBR,
   formatWhatsAppBR,
   generateOfficialAPACSerie7,
   generateOfficialTCUAuditPDF,
   getJourneyBrutoValue,
+  getLocalPushPermissionStatus,
   getOCIPriceTotal,
   getOfficialCNESFichaUrl,
   getPublicPortalBaseUrl,
   getStoredCloudConfig,
+  hydrateMissingContractExpiryDates,
+  LocalPushDeliveryChannel,
+  LocalPushPermissionState,
   maskNameLGPD,
   normalizeCnes7,
   normalizeJourneyCommunication,
   parseLegacyProposalText,
   recalculateSLAForJourneys,
+  requestLocalPushPermission,
+  resolveAuditLogUser,
   saveStoredCloudConfig,
   uploadFileToGoogleDriveApi,
   validateWhatsAppNumber,
@@ -142,7 +154,7 @@ function loadInitialState(): CimesState {
             Array.isArray(parsed.ociCatalog) && parsed.ociCatalog.length > 0
               ? parsed.ociCatalog
               : fallback.ociCatalog,
-          prestadores: parsed.prestadores,
+          prestadores: hydrateMissingContractExpiryDates(parsed.prestadores, fallback.prestadores),
           filaMunicipal: Array.isArray(parsed.filaMunicipal) ? parsed.filaMunicipal : [],
           jornadas: Array.isArray(parsed.jornadas)
             ? recalculateSLAForJourneys(parsed.jornadas).map(normalizeJourneyCommunication)
@@ -152,6 +164,11 @@ function loadInitialState(): CimesState {
             ...DEFAULT_REMINDER_CONFIG,
             ...(parsed.reminderConfig || {}),
           },
+          lgpdLastReviewDateIso:
+            typeof parsed.lgpdLastReviewDateIso === 'string' &&
+            /^\d{4}-\d{2}-\d{2}$/.test(parsed.lgpdLastReviewDateIso)
+              ? parsed.lgpdLastReviewDateIso
+              : fallback.lgpdLastReviewDateIso,
         };
         return merged;
       }
@@ -223,9 +240,18 @@ export function App() {
   // Google Maps Demo Key Client-Side Quota Defense
   const [quotaExceeded, setQuotaExceeded] = useState(false);
 
-  // Toasts
+  // Toasts & Local Push State
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const lastCriticalDelayKeyRef = useRef<string>('');
+  const lastContractPushKeyRef = useRef<string>('');
+  const lastLgpdReviewAlertKeyRef = useRef<string>('');
+  const [pushPermission, setPushPermission] = useState<LocalPushPermissionState>(
+    getLocalPushPermissionStatus
+  );
+  const [lastLocalPushAt, setLastLocalPushAt] = useState<string | null>(null);
+  const [lastLocalPushChannel, setLastLocalPushChannel] = useState<LocalPushDeliveryChannel | null>(
+    null
+  );
 
   // Cross-Device Real-Time Server Sync State
   const serverVersionRef = useRef<number>(0);
@@ -235,12 +261,27 @@ export function App() {
   const syncChannelRef = useRef<BroadcastChannel | null>(null);
   const lockedExternalModeRef = useRef<null | 'clinica' | 'paciente' | 'edital'>(null);
   const stateRef = useRef<CimesState>(state);
+  const currentAuditActorRef = useRef<string>('Operador Central CIMES');
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
   useEffect(() => {
     lockedExternalModeRef.current = lockedExternalMode;
   }, [lockedExternalMode]);
+  useEffect(() => {
+    if (persona === 'credenciado') {
+      currentAuditActorRef.current = 'Prestador Credenciado (CNES)';
+    } else if (persona === 'municipio') {
+      currentAuditActorRef.current = 'Município Solicitante (APS)';
+    } else if (persona === 'paciente') {
+      currentAuditActorRef.current = 'Portal do Beneficiário SUS';
+    } else if (persona === 'edital') {
+      currentAuditActorRef.current = 'Portal de Edital (Proponente)';
+    } else {
+      currentAuditActorRef.current =
+        workspaceUser?.displayName || workspaceUser?.email || 'Operador Central CIMES';
+    }
+  }, [persona, workspaceUser]);
 
   const [patientPortalView, setPatientPortalView] = useState<PatientPortalView | null>(null);
   const [patientPortalLoading, setPatientPortalLoading] = useState(false);
@@ -263,10 +304,12 @@ export function App() {
       text: string,
       type: 'success' | 'error' | 'info' = 'success',
       linkUrl?: string,
-      linkLabel?: string
+      linkLabel?: string,
+      actionLabel?: string,
+      onAction?: () => void
     ) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev, { id, text, type, linkUrl, linkLabel }]);
+      setToasts((prev) => [...prev, { id, text, type, linkUrl, linkLabel, actionLabel, onAction }]);
       setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, 6500);
@@ -402,7 +445,10 @@ export function App() {
   }, []);
 
   const commitState = useCallback(
-    (updater: (prev: CimesState) => CimesState, audit?: { evento: string; detalhe: string }) => {
+    (
+      updater: (prev: CimesState) => CimesState,
+      audit?: { evento: string; detalhe: string; usuario?: string }
+    ) => {
       let committedSnapshot: CimesState | null = null;
       setState((prev) => {
         const updatedRaw = updater(prev);
@@ -417,6 +463,15 @@ export function App() {
                   ts: new Date().toLocaleString('pt-BR'),
                   evento: audit.evento,
                   detalhe: audit.detalhe,
+                  usuario:
+                    audit.usuario ||
+                    (currentAuditActorRef.current !== 'Operador Central CIMES'
+                      ? currentAuditActorRef.current
+                      : resolveAuditLogUser({
+                          ts: '',
+                          evento: audit.evento,
+                          detalhe: audit.detalhe,
+                        })),
                 },
                 ...updatedRaw.auditLogs,
               ].slice(0, 200)
@@ -1224,8 +1279,12 @@ export function App() {
           serverVersionRef.current = remote.version;
 
           const prevState = stateRef.current;
+          const defaultPrestadores = createInitialState().prestadores;
           const nextNormalized: CimesState = {
             ...remote.state,
+            prestadores: Array.isArray(remote.state.prestadores)
+              ? hydrateMissingContractExpiryDates(remote.state.prestadores, defaultPrestadores)
+              : prevState.prestadores,
             reminderConfig: {
               ...DEFAULT_REMINDER_CONFIG,
               ...(remote.state.reminderConfig || {}),
@@ -1277,6 +1336,81 @@ export function App() {
     }
   }, [state, notify, lockedExternalMode, persona]);
 
+  const contractExpirySummary = useMemo(
+    () => evaluateExpiringContracts(state.prestadores, { warningDays: 30 }),
+    [state.prestadores]
+  );
+
+  // Automatic Local Push Notification when any provider contract expires within 30 days
+  // Strictly suppressed on external Patient / Clinic / Edital portals
+  useEffect(() => {
+    if (lockedExternalMode !== null || persona !== 'operador') return;
+    const key = contractExpirySummary.alerts
+      .map((a) => `${a.cnes}:${a.dataVencimentoIso}`)
+      .sort()
+      .join(',');
+    if (contractExpirySummary.alertCount > 0 && key !== lastContractPushKeyRef.current) {
+      lastContractPushKeyRef.current = key;
+      const result = dispatchLocalContractPushNotification(contractExpirySummary, {
+        onClickFocus: () => {
+          setPersona('operador');
+          setActiveTab('juridico');
+        },
+      });
+      setPushPermission(result.permission);
+      setLastLocalPushAt(result.timestamp);
+      setLastLocalPushChannel(result.channel);
+      notify(
+        `Push Local (Contratos ≤ 30 dias): ${result.body}`,
+        contractExpirySummary.expiredCount > 0 ? 'error' : 'info',
+        undefined,
+        undefined,
+        'Abrir Credenciamento Legal',
+        () => {
+          setPersona('operador');
+          setActiveTab('juridico');
+        }
+      );
+    } else if (contractExpirySummary.alertCount === 0) {
+      lastContractPushKeyRef.current = '';
+    }
+  }, [contractExpirySummary, notify, lockedExternalMode, persona]);
+
+  const lgpdReviewStatus = useMemo(
+    () => evaluateLgpdComplianceReview(state, { maxIntervalDays: 90 }),
+    [state.lgpdLastReviewDateIso, state.auditLogs]
+  );
+
+  // Automatic management alert when the last LGPD Compliance Report is older than 90 days
+  useEffect(() => {
+    if (lockedExternalMode !== null || persona !== 'operador') return;
+    const key = lgpdReviewStatus.isOverdue
+      ? `${lgpdReviewStatus.lastReviewDateIso || 'NEVER'}:${lgpdReviewStatus.overdueDays}`
+      : '';
+    if (lgpdReviewStatus.isOverdue && key !== lastLgpdReviewAlertKeyRef.current) {
+      lastLgpdReviewAlertKeyRef.current = key;
+      const result = dispatchLgpdReviewOverduePush(lgpdReviewStatus, {
+        onClickFocus: () => {
+          setPersona('operador');
+          setActiveTab('lgpd');
+        },
+      });
+      notify(
+        `Alerta Gestão LGPD (> 90 dias): ${result.body}`,
+        'error',
+        undefined,
+        undefined,
+        'Abrir Governança LGPD',
+        () => {
+          setPersona('operador');
+          setActiveTab('lgpd');
+        }
+      );
+    } else if (!lgpdReviewStatus.isOverdue) {
+      lastLgpdReviewAlertKeyRef.current = '';
+    }
+  }, [lgpdReviewStatus, notify, lockedExternalMode, persona]);
+
   // Badges counts
   const badges = useMemo(() => {
     const allAlerts = evaluateAllReminders(state);
@@ -1289,8 +1423,10 @@ export function App() {
       filaCount: state.filaMunicipal.length,
       cnesCount: state.prestadores.length,
       glosasAbertas,
+      contratosVencendo30d: contractExpirySummary.alertCount,
+      lgpdRevisaoVencida: lgpdReviewStatus.isOverdue ? 1 : 0,
     };
-  }, [state]);
+  }, [state, contractExpirySummary.alertCount, lgpdReviewStatus.isOverdue]);
 
   /* ------------------------------------------------------------------------ */
   /* HANDLERS: GLOBAL SEARCH & WHATSAPP                                       */
@@ -1686,6 +1822,56 @@ export function App() {
     notify(`Paciente ${item.paciente} alocado no protocolo ${id} (${clinic.nome}).`, 'success');
   };
 
+  const handleReallocateJourneyProvider = (journeyId: string, targetCnes: string) => {
+    const journey = state.jornadas.find((j) => j.id === journeyId);
+    const nextClinic = state.prestadores.find(
+      (p) => normalizeCnes7(p.cnes) === normalizeCnes7(targetCnes)
+    );
+    if (!journey || !nextClinic) return;
+
+    const prevCnesKey = normalizeCnes7(journey.cnes);
+    const nextCnesKey = normalizeCnes7(nextClinic.cnes);
+    if (prevCnesKey === nextCnesKey) {
+      notify(`A jornada ${journey.id} já está alocada em ${nextClinic.nome}.`, 'info');
+      return;
+    }
+
+    commitState(
+      (prev) => ({
+        ...prev,
+        prestadores: prev.prestadores.map((p) => {
+          const pKey = normalizeCnes7(p.cnes);
+          if (pKey === prevCnesKey) {
+            const cap = Math.max(1, Number(p.capacidade || 30));
+            return { ...p, slotsLivres: Math.min(cap, Number(p.slotsLivres || 0) + 1) };
+          }
+          if (pKey === nextCnesKey) {
+            return { ...p, slotsLivres: Math.max(0, Number(p.slotsLivres || 0) - 1) };
+          }
+          return p;
+        }),
+        jornadas: prev.jornadas.map((j) =>
+          j.id === journeyId
+            ? {
+                ...j,
+                cnes: nextClinic.cnes,
+                statusClinica: 'PENDENTE',
+              }
+            : j
+        ),
+      }),
+      {
+        evento: 'REALOCACAO_JORNADA_IA_CNES',
+        detalhe: `Jornada ${journey.id} realocada do CNES ${journey.cnes} para ${nextClinic.nome} (CNES ${nextClinic.cnes}) via recomendação IA CNES`,
+      }
+    );
+
+    notify(
+      `Jornada ${journey.id} realocada para ${nextClinic.nome} (CNES ${nextClinic.cnes}).`,
+      'success'
+    );
+  };
+
   const handleSubmitMunicipalRequest = (payload: MunicipalRequestPayload) => {
     const cleanCns = payload.cns.replace(/\D/g, '');
     const cleanWhats = payload.whatsapp.replace(/\D/g, '');
@@ -1840,6 +2026,104 @@ export function App() {
       );
       notify(`Atendimentos de ${p.nome} suspensos para revisão jurídica.`, 'info');
     }
+  };
+
+  const handleEnableBrowserPush = async () => {
+    const perm = await requestLocalPushPermission();
+    setPushPermission(perm);
+    if (perm === 'granted') {
+      const result = dispatchLocalContractPushNotification(contractExpirySummary, {
+        onClickFocus: () => {
+          setPersona('operador');
+          setActiveTab('juridico');
+        },
+      });
+      setLastLocalPushAt(result.timestamp);
+      setLastLocalPushChannel(result.channel);
+      notify(
+        contractExpirySummary.alertCount > 0
+          ? `Push do Navegador ativado e alerta enviado (${contractExpirySummary.alertCount} contrato(s) ≤ 30 dias).`
+          : 'Push do Navegador ativado. Você será avisado automaticamente quando um contrato estiver a ≤ 30 dias do vencimento.',
+        'success'
+      );
+    } else {
+      notify(
+        'Notificações nativas indisponíveis ou recusadas neste navegador; o alerta Push Local In-App permanece ativo.',
+        'info'
+      );
+    }
+  };
+
+  const handleDispatchLocalContractPush = () => {
+    const result = dispatchLocalContractPushNotification(contractExpirySummary, {
+      onClickFocus: () => {
+        setPersona('operador');
+        setActiveTab('juridico');
+      },
+    });
+    setPushPermission(result.permission);
+    setLastLocalPushAt(result.timestamp);
+    setLastLocalPushChannel(result.channel);
+    if (contractExpirySummary.alertCount === 0) {
+      notify(result.body, 'success');
+      return;
+    }
+    commitState((prev) => prev, {
+      evento: 'NOTIFICACAO_PUSH_CONTRATO_30D',
+      detalhe: `Push Local disparado (${result.channel}): ${contractExpirySummary.alertCount} contrato(s) vencendo em ≤ 30 dias`,
+    });
+    notify(
+      `${result.title} — ${result.body}`,
+      contractExpirySummary.expiredCount > 0 ? 'error' : 'info'
+    );
+  };
+
+  const handleRenewContract = (cnes: string, months = 12) => {
+    const target = state.prestadores.find((x) => normalizeCnes7(x.cnes) === normalizeCnes7(cnes));
+    if (!target) return;
+    const novaData = computeRenewedContractDateIso(target.dataVencimentoContrato, months);
+    commitState(
+      (prev) => ({
+        ...prev,
+        prestadores: prev.prestadores.map((item) =>
+          normalizeCnes7(item.cnes) === normalizeCnes7(cnes)
+            ? { ...item, dataVencimentoContrato: novaData }
+            : item
+        ),
+      }),
+      {
+        evento: 'RENOVACAO_VIGENCIA_CONTRATO',
+        detalhe: `Contrato ${target.numeroContrato || target.cnes} (${target.nome}) renovado por +${months} meses até ${formatIsoDateBR(novaData)}`,
+      }
+    );
+    notify(
+      `Vigência de ${target.nome} renovada (+${months} meses) até ${formatIsoDateBR(novaData)}.`,
+      'success'
+    );
+  };
+
+  const handleUpdateContractDate = (cnes: string, isoDate: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return;
+    const target = state.prestadores.find((x) => normalizeCnes7(x.cnes) === normalizeCnes7(cnes));
+    if (!target) return;
+    commitState(
+      (prev) => ({
+        ...prev,
+        prestadores: prev.prestadores.map((item) =>
+          normalizeCnes7(item.cnes) === normalizeCnes7(cnes)
+            ? { ...item, dataVencimentoContrato: isoDate }
+            : item
+        ),
+      }),
+      {
+        evento: 'ATUALIZACAO_VIGENCIA_CONTRATO',
+        detalhe: `Vigência do contrato ${target.numeroContrato || target.cnes} (${target.nome}) ajustada para ${formatIsoDateBR(isoDate)}`,
+      }
+    );
+    notify(
+      `Data de vencimento contratual de ${target.nome} atualizada para ${formatIsoDateBR(isoDate)}.`,
+      'info'
+    );
   };
 
   const handleSubmitEdital = async (payload: EditalSubmissionPayload) => {
@@ -3494,6 +3778,8 @@ export function App() {
       id: 'juridico',
       label: 'Credenciamento Legal',
       icon: <FileSignature className="w-4 h-4 shrink-0" />,
+      badge: badges.contratosVencendo30d > 0 ? badges.contratosVencendo30d : undefined,
+      badgeTone: 'danger',
     },
     {
       id: 'cnes',
@@ -3511,6 +3797,8 @@ export function App() {
       id: 'lgpd',
       label: 'Governança LGPD & QA',
       icon: <Shield className="w-4 h-4 shrink-0" />,
+      badge: badges.lgpdRevisaoVencida > 0 ? badges.lgpdRevisaoVencida : undefined,
+      badgeTone: 'danger',
     },
   ];
 
@@ -3872,6 +4160,13 @@ export function App() {
                 onToggleChecklist={handleToggleJuridicoChecklist}
                 onUploadContrato={handleUploadContratoDrive}
                 onHomologar={handleHomologarCNES}
+                onRenewContract={handleRenewContract}
+                onUpdateContractDate={handleUpdateContractDate}
+                onEnableBrowserPush={handleEnableBrowserPush}
+                onDispatchLocalPush={handleDispatchLocalContractPush}
+                pushPermission={pushPermission}
+                lastLocalPushAt={lastLocalPushAt}
+                lastLocalPushChannel={lastLocalPushChannel}
               />
             )}
 
@@ -3890,6 +4185,14 @@ export function App() {
                 onTestWhatsAppClinic={handleTestClinicWhatsApp}
                 onOpenInviteModal={(cnes) => setInviteModalCnes(cnes)}
                 onHomologar={handleHomologarCNES}
+                onAllocateQueueItem={handleAllocateQueueItem}
+                onReallocateJourneyProvider={handleReallocateJourneyProvider}
+                onAiRecommendationLogged={(targetId, recommendedCnes, providerName, waitReductionDays) => {
+                  commitState((prev) => prev, {
+                    evento: 'SUGESTAO_ALOCACAO_IA_CNES',
+                    detalhe: `IA CNES recomendou ${providerName} (CNES ${recommendedCnes}) para ${targetId} (redução est. ${waitReductionDays}d)`,
+                  });
+                }}
               />
             )}
 
@@ -3947,6 +4250,9 @@ export function App() {
                 state={state}
                 taxaAdm={taxaAdm}
                 workspaceMeta={workspaceMeta}
+                operatorName={
+                  workspaceUser?.displayName || workspaceUser?.email || 'Operador Central CIMES'
+                }
                 onOpenCloudModal={() => setCloudModalOpen(true)}
                 onExportDbStrategy={() => {
                   const res = exportDatabaseLgpdArchitecturePDF();
@@ -3958,14 +4264,51 @@ export function App() {
                 }}
                 onExportLgpdComplianceReport={() => {
                   const res = exportLgpdComplianceReportPDF(state, workspaceMeta);
-                  commitState((prev) => prev, {
-                    evento: 'EXPORTACAO_RELATORIO_CONFORMIDADE_LGPD',
-                    detalhe: `Relatório ROPA/LGPD ${res.fileName} gerado (${res.uniqueSubjectsCount} titular(es), ${res.zeroCidViolations} violação(ões) Zero CID, Selo ${res.hash64.slice(0, 14)})`,
-                  });
+                  const todayIso = new Date().toISOString().slice(0, 10);
+                  commitState(
+                    (prev) => ({
+                      ...prev,
+                      lgpdLastReviewDateIso: todayIso,
+                    }),
+                    {
+                      evento: 'EXPORTACAO_RELATORIO_CONFORMIDADE_LGPD',
+                      detalhe: `Relatório ROPA/LGPD ${res.fileName} gerado (${res.uniqueSubjectsCount} titular(es), ${res.zeroCidViolations} violação(ões) Zero CID, Selo ${res.hash64.slice(0, 14)}) — Data de Revisão atualizada para ${formatIsoDateBR(todayIso)}`,
+                    }
+                  );
                   notify(
-                    `Relatório de Conformidade LGPD (${res.fileName}) gerado e baixado com selo SHA-256.`,
+                    `Relatório de Conformidade LGPD (${res.fileName}) gerado! Data de Revisão atualizada para ${formatIsoDateBR(todayIso)}.`,
                     'success'
                   );
+                }}
+                onUpdateLgpdReviewDate={(isoDate) => {
+                  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return;
+                  commitState(
+                    (prev) => ({
+                      ...prev,
+                      lgpdLastReviewDateIso: isoDate,
+                    }),
+                    {
+                      evento: 'ATUALIZACAO_DATA_REVISAO_LGPD',
+                      detalhe: `Data de Revisão de Conformidade LGPD ajustada manualmente para ${formatIsoDateBR(isoDate)}`,
+                    }
+                  );
+                  notify(
+                    `Data de Revisão de Conformidade LGPD atualizada para ${formatIsoDateBR(isoDate)}.`,
+                    'info'
+                  );
+                }}
+                onNotifyLgpdReviewOverdue={() => {
+                  const result = dispatchLgpdReviewOverduePush(lgpdReviewStatus, {
+                    onClickFocus: () => {
+                      setPersona('operador');
+                      setActiveTab('lgpd');
+                    },
+                  });
+                  commitState((prev) => prev, {
+                    evento: 'ALERTA_GESTAO_REVISAO_LGPD_90D',
+                    detalhe: `Equipe de gestão notificada (${result.channel}): último relatório de conformidade LGPD há ${lgpdReviewStatus.daysSinceLastReview ?? '>90'} dias`,
+                  });
+                  notify(`Notificação à Gestão enviada: ${result.body}`, 'error');
                 }}
                 onAuditCompleted={(report) => {
                   commitState((prev) => prev, {
@@ -3975,6 +4318,16 @@ export function App() {
                   notify(
                     `Auditoria 100% concluída: ${report.passedTests}/${report.totalTests} verificações aprovadas (${report.passRatePct}%).`,
                     report.failedTests === 0 ? 'success' : 'error'
+                  );
+                }}
+                onAuditLogsExported={(result) => {
+                  commitState((prev) => prev, {
+                    evento: 'EXPORTACAO_AUDITORIA_PDF_ASSINADO',
+                    detalhe: `Extrato ${result.fileName} gerado com ${result.exportedCount} evento(s) e assinatura digital simulada (${result.signature.verificationCode}) por ${result.signature.signerName}`,
+                  });
+                  notify(
+                    `PDF de Auditoria (${result.fileName}) gerado com assinatura digital simulada (${result.signature.verificationCode}).`,
+                    'success'
                   );
                 }}
               />
@@ -4224,6 +4577,18 @@ export function App() {
                 >
                   {t.linkLabel || 'Abrir'}
                 </a>
+              )}
+              {t.onAction && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    t.onAction?.();
+                    setToasts((prev) => prev.filter((item) => item.id !== t.id));
+                  }}
+                  className="ml-2 underline font-semibold text-amber-300 hover:text-amber-200 cursor-pointer"
+                >
+                  {t.actionLabel || 'Ver detalhes'}
+                </button>
               )}
             </div>
             <button

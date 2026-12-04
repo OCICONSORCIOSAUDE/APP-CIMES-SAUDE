@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ExternalLink,
   FileSpreadsheet,
   Mail,
@@ -10,8 +11,14 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { CimesState } from '../../types/cimes';
-import { formatWhatsAppBR, getOfficialCNESFichaUrl } from '../../utils/cimesUtils';
+import {
+  formatWhatsAppBR,
+  getOfficialCNESFichaUrl,
+  getZeroSlotCapacityBottlenecks,
+  isProviderZeroSlots,
+} from '../../utils/cimesUtils';
 import { RedeMapaGrounding } from '../maps/RedeMapaGrounding';
+import { CnesAiAllocationPanel } from './CnesAiAllocationPanel';
 
 interface TabCNESProps {
   state: CimesState;
@@ -21,6 +28,19 @@ interface TabCNESProps {
   onTestWhatsAppClinic: (cnes: string, phone: string, nome: string) => void;
   onOpenInviteModal: (cnes: string) => void;
   onHomologar: (cnes: string) => void;
+  onAllocateQueueItem?: (
+    itemId: string,
+    cnes: string,
+    dataAgendada: string,
+    horaAgendada: string
+  ) => void;
+  onReallocateJourneyProvider?: (journeyId: string, newCnes: string) => void;
+  onAiRecommendationLogged?: (
+    targetId: string,
+    recommendedCnes: string,
+    providerName: string,
+    waitReductionDays: number
+  ) => void;
 }
 
 export const TabCNES: React.FC<TabCNESProps> = ({
@@ -31,14 +51,26 @@ export const TabCNES: React.FC<TabCNESProps> = ({
   onTestWhatsAppClinic,
   onOpenInviteModal,
   onHomologar,
+  onAllocateQueueItem,
+  onReallocateJourneyProvider,
+  onAiRecommendationLogged,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('TODOS');
 
+  const bottleneckSummary = useMemo(
+    () => getZeroSlotCapacityBottlenecks(state.prestadores),
+    [state.prestadores]
+  );
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return state.prestadores.filter((p) => {
-      if (statusFilter !== 'TODOS' && p.status !== statusFilter) return false;
+      if (statusFilter === 'SEM_VAGAS') {
+        if (!isProviderZeroSlots(p)) return false;
+      } else if (statusFilter !== 'TODOS' && p.status !== statusFilter) {
+        return false;
+      }
       if (
         q &&
         !`${p.cnes} ${p.nome} ${p.municipio} ${p.whatsapp || ''} ${p.email || ''} ${p.cnpj || ''}`
@@ -93,6 +125,14 @@ export const TabCNES: React.FC<TabCNESProps> = ({
         </div>
       </div>
 
+      {/* AI-Powered Provider Allocation Panel (Occupancy + Report Turnaround + Proximity) */}
+      <CnesAiAllocationPanel
+        state={state}
+        onAllocateQueueItem={onAllocateQueueItem}
+        onReallocateJourneyProvider={onReallocateJourneyProvider}
+        onAiRecommendationLogged={onAiRecommendationLogged}
+      />
+
       {/* Interactive Google Map + Google Maps Grounding (TFD & Network Support) */}
       <RedeMapaGrounding prestadores={state.prestadores} onOpenFichaCNES={onOpenFichaCNES} />
 
@@ -108,18 +148,40 @@ export const TabCNES: React.FC<TabCNESProps> = ({
               className="w-full pl-9 pr-3 py-2 border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-sky-600"
             />
           </div>
-          <div className="flex items-center gap-2">
-            <SlidersHorizontal className="w-3.5 h-3.5 text-slate-400" />
-            <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="px-3 py-2 border border-slate-200 rounded-lg text-xs font-medium text-slate-700 bg-white"
-            >
-              <option value="TODOS">Todos os Status</option>
-              <option value="CREDENCIADO">Credenciados Ativos</option>
-              <option value="AGUARDANDO_JURIDICO">Aguardando Parecer Jurídico</option>
-              <option value="BLOQUEADO_ANTI_GLOSA">Bloqueados Anti-Glosa</option>
-            </select>
+          <div className="flex flex-wrap items-center gap-2">
+            {bottleneckSummary.totalBottlenecks > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setStatusFilter((prev) => (prev === 'SEM_VAGAS' ? 'TODOS' : 'SEM_VAGAS'))
+                }
+                aria-pressed={statusFilter === 'SEM_VAGAS'}
+                className={`px-3 py-2 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer tabular-nums transition-colors ${
+                  statusFilter === 'SEM_VAGAS'
+                    ? 'border-rose-700 bg-rose-700 text-white'
+                    : 'border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-900'
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                Gargalo: {bottleneckSummary.totalBottlenecks} com 0 vagas livres
+              </button>
+            )}
+            <div className="flex items-center gap-2">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-slate-400" />
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="px-3 py-2 border border-slate-200 rounded-lg text-xs font-medium text-slate-700 bg-white"
+              >
+                <option value="TODOS">Todos os Status</option>
+                <option value="SEM_VAGAS">
+                  Gargalo de Capacidade (0 vagas livres · {bottleneckSummary.totalBottlenecks})
+                </option>
+                <option value="CREDENCIADO">Credenciados Ativos</option>
+                <option value="AGUARDANDO_JURIDICO">Aguardando Parecer Jurídico</option>
+                <option value="BLOQUEADO_ANTI_GLOSA">Bloqueados Anti-Glosa</option>
+              </select>
+            </div>
           </div>
         </div>
 
@@ -144,8 +206,16 @@ export const TabCNES: React.FC<TabCNESProps> = ({
               ) : (
                 filtered.map((p) => {
                   const formattedWa = formatWhatsAppBR(p.whatsapp);
+                  const zeroSlots = isProviderZeroSlots(p);
                   return (
-                    <tr key={p.cnes} className="hover:bg-slate-50/80 transition-colors">
+                    <tr
+                      key={p.cnes}
+                      className={`transition-colors ${
+                        zeroSlots
+                          ? 'bg-rose-50/45 hover:bg-rose-50/85'
+                          : 'hover:bg-slate-50/80'
+                      }`}
+                    >
                       <td className="py-3 px-4 align-top">
                         <div className="font-mono font-bold text-navy-900 tabular-nums">
                           {p.cnes}
@@ -163,7 +233,18 @@ export const TabCNES: React.FC<TabCNESProps> = ({
                         </div>
                       </td>
                       <td className="py-3 px-4 align-top">
-                        <div className="font-semibold text-slate-900">{p.nome}</div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-slate-900">{p.nome}</span>
+                          {zeroSlots && (
+                            <span
+                              role="status"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-rose-300 bg-rose-100 text-rose-900 text-[10px] font-bold whitespace-nowrap shrink-0"
+                            >
+                              <AlertTriangle className="w-3 h-3 text-rose-700 shrink-0" />
+                              0 vagas livres · Gargalo
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
                           {p.municipio}/MG {p.cnpj ? `· CNPJ ${p.cnpj}` : ''}
                         </div>
@@ -206,8 +287,10 @@ export const TabCNES: React.FC<TabCNESProps> = ({
                             : 'Bloqueado Anti-Glosa'}
                         </div>
                         <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
-                          {p.horarioInicio || '07:00'}–{p.horarioFim || '18:00'} · Vagas:{' '}
-                          {p.slotsLivres || 0}/{p.capacidade || 30}
+                          {p.horarioInicio || '07:00'}–{p.horarioFim || '18:00'} ·{' '}
+                          <span className={zeroSlots ? 'font-bold text-rose-700' : ''}>
+                            Vagas: {p.slotsLivres || 0}/{p.capacidade || 30}
+                          </span>
                         </div>
                       </td>
                       <td className="py-3 px-4 align-top text-right">
