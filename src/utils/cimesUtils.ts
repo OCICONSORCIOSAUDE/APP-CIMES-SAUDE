@@ -22,6 +22,7 @@ import {
   WorkspaceMetadata,
 } from '../types/cimes';
 import { CLOUD_CFG_KEY, DEFAULT_REMINDER_CONFIG, DEFAULT_TOKEN } from '../data/initialState';
+import { appendClinicKeyToUrl } from '../services/authSessionService';
 
 export function getPublicPortalBaseUrl(): string {
   if (typeof window === 'undefined' || !window.location?.href) {
@@ -636,7 +637,10 @@ export function buildWhatsAppClinicMessage(
 } {
   const basePortal = getPublicPortalBaseUrl();
   const normCnes = normalizeCnes7(j.cnes) || j.cnes;
-  const magicLink = `${basePortal}?lote_cnes=${encodeURIComponent(normCnes)}&protocolo=${encodeURIComponent(j.id)}`;
+  const magicLink = appendClinicKeyToUrl(
+    `${basePortal}?lote_cnes=${encodeURIComponent(normCnes)}&protocolo=${encodeURIComponent(j.id)}`,
+    normCnes
+  );
   const clinicaNome = prest ? prest.nome : 'Unidade Credenciada';
 
   if (stageCode === 'LAUDO_CRITICO' || stageCode === 'LAUDO_COBRANCA') {

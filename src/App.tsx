@@ -50,11 +50,14 @@ import {
   submitPatientPortalResponse,
 } from './services/portalSyncService';
 import {
+  appendClinicKeyToUrl,
   fetchAuthStatus,
+  fetchSignedClinicKeys,
   logoutOperator,
   OperatorSessionUser,
   ROLE_ALLOWED_TABS,
   ROLE_LABELS,
+  setClinicPortalKey,
 } from './services/authSessionService';
 import { OperatorAuthGate } from './components/auth/OperatorAuthGate';
 import { createInitialState, DEFAULT_REMINDER_CONFIG, STORAGE_KEY } from './data/initialState';
@@ -282,6 +285,7 @@ export function App() {
   const [patientPortalLoading, setPatientPortalLoading] = useState(false);
   const [patientPortalSubmitting, setPatientPortalSubmitting] = useState(false);
   const [patientPortalError, setPatientPortalError] = useState<string | null>(null);
+  const [clinicPortalAuthError, setClinicPortalAuthError] = useState<string | null>(null);
 
   const updateWorkspaceMeta = useCallback(
     (updater: (prev: WorkspaceMetadata) => WorkspaceMetadata) => {
@@ -988,7 +992,15 @@ export function App() {
       staticHostDetectedRef.current = true;
       return;
     }
+    if (res.unauthorized) {
+      setClinicPortalAuthError(
+        res.error ||
+          'Link de acesso da clínica ausente ou expirado. Solicite o link atualizado pelo WhatsApp da Central CIMES.'
+      );
+      return;
+    }
     if (res.ok && res.prestador && Array.isArray(res.jornadas)) {
+      setClinicPortalAuthError(null);
       serverVersionRef.current = res.version;
       setState((prev) => {
         const otherPrestadores = prev.prestadores.filter(
@@ -1013,6 +1025,7 @@ export function App() {
     const params = new URLSearchParams(window.location.search);
     const conviteCnes = params.get('convite');
     const loteCnes = params.get('lote_cnes');
+    const clinicKeyParam = params.get('k');
     const confirmarId = params.get('confirmar');
     const protocoloParam = params.get('protocolo');
 
@@ -1027,6 +1040,9 @@ export function App() {
       setPersona('edital');
     } else if (loteCnes) {
       const clean = loteCnes.replace(/\D/g, '').padStart(7, '0');
+      if (clinicKeyParam) {
+        setClinicPortalKey(clean, clinicKeyParam);
+      }
       detectedExternalMode = 'clinica';
       lockedExternalModeRef.current = 'clinica';
       setLockedExternalMode('clinica');
@@ -1164,6 +1180,7 @@ export function App() {
     if (!allowedTabs.includes(activeTab)) {
       setActiveTab(allowedTabs[0]);
     }
+    void fetchSignedClinicKeys();
     void fetchServerState().then((remote) => {
       if (!remote || !remote.state || !Array.isArray(remote.state.jornadas)) {
         return;
@@ -1672,11 +1689,12 @@ export function App() {
   const handleWhatsAppFinance = (id: string) => {
     const j = state.jornadas.find((x) => x.id === id);
     if (!j) return;
-    const prest = state.prestadores.find((p) => p.cnes === j.cnes);
+    const normCnes = normalizeCnes7(j.cnes);
+    const prest = state.prestadores.find((p) => normalizeCnes7(p.cnes) === normCnes);
     const phone = String(prest?.whatsapp || '').replace(/\D/g, '');
     if (phone.length < 10) {
       notify(
-        `Estabelecimento ${prest ? prest.nome : j.cnes} sem WhatsApp cadastrado na Ficha CNES 360°.`,
+        `Estabelecimento ${prest ? prest.nome : normCnes} sem WhatsApp cadastrado na Ficha CNES 360°.`,
         'error'
       );
       return;
@@ -2294,6 +2312,7 @@ export function App() {
         detalhe: `Novo estabelecimento CNES ${created.cnes} (${created.nome} · ${created.municipio}/MG) cadastrado`,
       }
     );
+    void fetchSignedClinicKeys([created.cnes]);
     setCnesFichaCode(null);
     setCnesNewMode(false);
     notify(
@@ -2309,7 +2328,10 @@ export function App() {
       return;
     }
     const cleanCnes = normalizeCnes7(cnes);
-    const magicLink = `${getPublicPortalBaseUrl()}?lote_cnes=${encodeURIComponent(cleanCnes)}`;
+    const magicLink = appendClinicKeyToUrl(
+      `${getPublicPortalBaseUrl()}?lote_cnes=${encodeURIComponent(cleanCnes)}`,
+      cleanCnes
+    );
     setWhatsAppPreview({
       title: 'Teste de Canal WhatsApp · Clínica Credenciada CNES',
       recipientName: `${nome} (CNES ${cleanCnes})`,
@@ -3680,7 +3702,10 @@ export function App() {
           cnes: p.cnes,
           quantidade: itens.length,
           listaPacientes,
-          portalUrl: `${getPublicPortalBaseUrl()}?lote_cnes=${encodeURIComponent(p.cnes)}`,
+          portalUrl: appendClinicKeyToUrl(
+            `${getPublicPortalBaseUrl()}?lote_cnes=${encodeURIComponent(p.cnes)}`,
+            p.cnes
+          ),
         }),
       });
       const data = await res.json();
@@ -3873,6 +3898,7 @@ export function App() {
                   </span>
                   <span className="text-sky-300 font-mono text-[10px]">
                     {ROLE_LABELS[operatorSession.role].split(' ')[0]}
+                    {operatorSession.role === 'AUDITOR_LGPD' ? ' · Leitura' : ''}
                   </span>
                   <button
                     type="button"
@@ -4368,7 +4394,53 @@ export function App() {
       {/* =================================================================== */}
       {/* PORTAL 3: PRESTADOR CREDENCIADO                                     */}
       {/* =================================================================== */}
-      {persona === 'credenciado' && (
+      {persona === 'credenciado' && lockedExternalMode === 'clinica' && clinicPortalAuthError ? (
+        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 sm:p-6">
+          <div className="max-w-lg w-full bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8 space-y-5">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-700 shrink-0">
+                <Shield className="w-5 h-5" />
+              </div>
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-amber-700">
+                  Portal do Prestador Credenciado · Proteção LGPD
+                </p>
+                <h1 className="text-lg font-extrabold text-slate-900">
+                  Link de acesso não autorizado ou incompleto
+                </h1>
+              </div>
+            </div>
+            <p className="text-sm text-slate-600 leading-relaxed">{clinicPortalAuthError}</p>
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-xs text-slate-600 space-y-1">
+              <p className="font-semibold text-slate-800">Como acessar sua fila de agendamentos:</p>
+              <p>
+                Abra diretamente o link oficial enviado no WhatsApp da Central de Regulação CIMES — ele já inclui a chave segura da sua clínica, sem precisar digitar senha.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2.5 pt-1">
+              <a
+                href={`https://wa.me/5538999003600?text=${encodeURIComponent(
+                  `Olá Central CIMES! Precisamos do link atualizado de acesso ao Portal do Prestador${lockedClinicCnes ? ` (CNES ${lockedClinicCnes})` : ''}.`
+                )}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold transition-colors"
+              >
+                Solicitar Link no WhatsApp CIMES
+              </a>
+              <button
+                type="button"
+                onClick={() => {
+                  if (lockedClinicCnes) void loadExternalClinicView(lockedClinicCnes);
+                }}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold transition-colors"
+              >
+                Tentar novamente
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : persona === 'credenciado' && (
         <PortalCredenciado
           state={state}
           lockedClinicCnes={lockedClinicCnes}

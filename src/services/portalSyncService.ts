@@ -1,5 +1,5 @@
 import { CimesState, JornadaOCI, PatientPortalView, PrestadorCNES, PrestadorUpdatePayload } from '../types/cimes';
-import { getAuthHeaders } from './authSessionService';
+import { getAuthHeaders, getClinicPortalKey } from './authSessionService';
 
 export function normalizeProtocolId(raw: string | null | undefined): string {
   const cleaned = String(raw || '')
@@ -42,6 +42,7 @@ export interface ClinicPortalApiResponse {
   jornadas?: JornadaOCI[];
   affectedCount?: number;
   backendUnavailable?: boolean;
+  unauthorized?: boolean;
   error?: string;
 }
 
@@ -155,11 +156,14 @@ export async function submitPatientPortalResponse(
 
 export async function fetchClinicPortalView(cnes: string): Promise<ClinicPortalApiResponse> {
   const cleanCnes = String(cnes || '').replace(/\D/g, '').padStart(7, '0');
+  const clinicKey = getClinicPortalKey(cleanCnes);
+  const headers = getAuthHeaders({ Accept: 'application/json' });
+  if (clinicKey) headers['X-Clinic-Key'] = clinicKey;
   try {
     const res = await fetch(`/api/portal/clinica/${encodeURIComponent(cleanCnes)}`, {
       method: 'GET',
       cache: 'no-store',
-      headers: { Accept: 'application/json' },
+      headers,
     });
     if (!isJsonResponse(res)) {
       return { ok: false, version: 0, updatedAt: '', backendUnavailable: true };
@@ -170,6 +174,7 @@ export async function fetchClinicPortalView(cnes: string): Promise<ClinicPortalA
         ok: false,
         version: data.version || 0,
         updatedAt: data.updatedAt || '',
+        unauthorized: res.status === 401 || res.status === 403,
         error: data.error || 'Estabelecimento CNES não localizado na Central CIMES.',
       };
     }
@@ -206,10 +211,13 @@ export async function submitClinicPortalResponse(
   payload: ClinicPortalActionPayload
 ): Promise<ClinicPortalApiResponse> {
   const cleanCnes = String(cnes || '').replace(/\D/g, '').padStart(7, '0');
+  const clinicKey = getClinicPortalKey(cleanCnes);
+  const headers = getAuthHeaders({ 'Content-Type': 'application/json', Accept: 'application/json' });
+  if (clinicKey) headers['X-Clinic-Key'] = clinicKey;
   try {
     const res = await fetch(`/api/portal/clinica/${encodeURIComponent(cleanCnes)}/respond`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers,
       body: JSON.stringify(payload),
     });
     if (!isJsonResponse(res)) {
@@ -221,6 +229,7 @@ export async function submitClinicPortalResponse(
         ok: false,
         version: data.version || 0,
         updatedAt: data.updatedAt || '',
+        unauthorized: res.status === 401 || res.status === 403,
         error: data.error || 'Não foi possível enviar o retorno da clínica para a Central CIMES.',
       };
     }

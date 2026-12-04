@@ -930,7 +930,7 @@ export async function runFullAppAuditSuite(
     }
 
     try {
-      const [statusRes, syncGetRes, syncPutRes, aiAllocRes, aiRemRes] = await Promise.all([
+      const [statusRes, syncGetRes, syncPutRes, aiAllocRes, aiRemRes, clinicUnsignedRes] = await Promise.all([
         fetch(`${apiBase}/api/auth/status`),
         fetch(`${apiBase}/api/sync/state`),
         fetch(`${apiBase}/api/sync/state`, {
@@ -948,15 +948,17 @@ export async function runFullAppAuditSuite(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({}),
         }),
+        fetch(`${apiBase}/api/portal/clinica/1234567`),
       ]);
       authStatusCode = statusRes.status;
-      unauthCodes = `syncGET=${syncGetRes.status} syncPUT=${syncPutRes.status} aiCNES=${aiAllocRes.status} aiLembrete=${aiRemRes.status}`;
+      unauthCodes = `syncGET=${syncGetRes.status} syncPUT=${syncPutRes.status} aiCNES=${aiAllocRes.status} aiLembrete=${aiRemRes.status} clinicaSemChave=${clinicUnsignedRes.status}`;
       serverAuthGuardOk =
         statusRes.ok &&
         syncGetRes.status === 401 &&
         syncPutRes.status === 401 &&
         aiAllocRes.status === 401 &&
-        aiRemRes.status === 401;
+        aiRemRes.status === 401 &&
+        clinicUnsignedRes.status === 401;
     } catch {
       serverAuthGuardOk = false;
       unauthCodes = 'unreachable';
@@ -1486,28 +1488,26 @@ export async function runFullAppAuditSuite(
 
     try {
       if (!authToken) {
-        // Unauthenticated run: verify /api/sync/state is fail-closed (401) while Zero-CID Patient & Scoped Clinic portals remain operational
+        // Unauthenticated run: verify /api/sync/state & unsigned /api/portal/clinica/:cnes are fail-closed (401) while Zero-CID Patient portal remains operational
         const existingProtocol = state.jornadas[0]?.id || 'OCI-904112';
-        const [syncDenyRes, patLiveRes, clinicLiveRes] = await Promise.all([
+        const [syncDenyRes, patLiveRes, clinicGetDenyRes, clinicPostDenyRes] = await Promise.all([
           fetch(`${base}/api/sync/state`),
           fetch(`${base}/api/portal/paciente/${encodeURIComponent(`${existingProtocol.toLowerCase()}.`)}`),
           fetch(`${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}`),
+          fetch(`${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}/respond`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'CONFIRM_SINGLE', journeyId: existingProtocol }),
+          }),
         ]);
         const patJson = (await patLiveRes.json().catch(() => ({}))) as {
           ok?: boolean;
           portalView?: Record<string, unknown>;
         };
-        const clinicJson = (await clinicLiveRes.json().catch(() => ({}))) as {
-          ok?: boolean;
-          jornadas?: JornadaOCI[];
-        };
         const rawPat = JSON.stringify(patJson.portalView || {});
         const patZeroLeak =
           !rawPat.includes(state.jornadas[0]?.cns || '__NONE__') &&
           !rawPat.includes(state.jornadas[0]?.cpf || '__NONE__');
-        const clinicScopedOk = (clinicJson.jornadas || []).every(
-          (j) => normalizeCnes7(j.cnes) === targetCnes
-        );
 
         s8Tests.push({
           id: 'S8-01',
@@ -1526,9 +1526,9 @@ export async function runFullAppAuditSuite(
         s8Tests.push({
           id: 'S8-03',
           suiteId: 'multi_dispositivo_sync',
-          label: 'Isolamento CNES do Portal da Clínica (/api/portal/clinica/:cnes)',
-          passed: clinicLiveRes.ok && Boolean(clinicJson.ok) && clinicScopedOk,
-          detail: `CNES ${targetCnes} isolado com ${clinicJson.jornadas?.length || 0} jornada(s) própria(s)`,
+          label: 'Proteção CNES por Link Assinado (/api/portal/clinica/:cnes bloqueia acesso sem chave)',
+          passed: clinicGetDenyRes.status === 401 && clinicPostDenyRes.status === 401,
+          detail: `Consulta e escrita sem link assinado do CNES ${targetCnes} bloqueadas (GET=${clinicGetDenyRes.status}, POST=${clinicPostDenyRes.status})`,
         });
         s8Tests.push({
           id: 'S8-04',
@@ -1664,21 +1664,44 @@ export async function runFullAppAuditSuite(
           detail: `Central CIMES reconheceu resposta do celular: ${syncedPatJ?.statusConfirmacao || '-'} (${syncedPatJ?.propostaReagendamento || '-'})`,
         });
 
-        // S8-03: Clinic phone/PC fetches scoped CNES queue and sends proposal + message -> Central recognizes
-        const clinicGetRes = await fetch(`${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}`);
-        const clinicGetJson = (await clinicGetRes.json()) as {
+        // S8-03: Clinic phone/PC uses signed magic key (no operator password) -> scoped CNES + LGPD PII minimization
+        const clinicUnsignedDenyRes = await fetch(
+          `${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}`
+        );
+        const clinicLinksRes = await fetch(`${base}/api/portal/clinica-links`, {
+          headers: buildHeaders({ Accept: 'application/json' }),
+        });
+        const clinicLinksJson = (await clinicLinksRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          keys?: Record<string, string>;
+        };
+        const signedClinicKey = clinicLinksJson.keys?.[targetCnes] || '';
+
+        const clinicGetRes = await fetch(
+          `${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}`,
+          {
+            headers: { 'X-Clinic-Key': signedClinicKey },
+          }
+        );
+        const clinicGetJson = (await clinicGetRes.json().catch(() => ({}))) as {
           ok?: boolean;
           jornadas?: JornadaOCI[];
         };
         const allScopedToCnes = (clinicGetJson.jornadas || []).every(
           (j) => normalizeCnes7(j.cnes) === targetCnes
         );
+        const clinicPiiMinimized = (clinicGetJson.jornadas || []).every(
+          (j) => !j.cpf && !j.cns && !j.whatsapp && !j.nomeMae
+        );
 
         const clinicPropRes = await fetch(
           `${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}/respond`,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Clinic-Key': signedClinicKey,
+            },
             body: JSON.stringify({
               action: 'PROPOSE_SINGLE',
               journeyId: testProtocolId,
@@ -1692,7 +1715,10 @@ export async function runFullAppAuditSuite(
           `${base}/api/portal/clinica/${encodeURIComponent(targetCnes)}/respond`,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Clinic-Key': signedClinicKey,
+            },
             body: JSON.stringify({
               action: 'SEND_MESSAGE',
               journeyId: testProtocolId,
@@ -1710,16 +1736,20 @@ export async function runFullAppAuditSuite(
         s8Tests.push({
           id: 'S8-03',
           suiteId: 'multi_dispositivo_sync',
-          label: 'Resposta da Clínica (Proposta & Mensagem CNES) Reconhecida na Central CIMES',
+          label: 'Portal Clínica via Link Assinado (Zero Senha, Minimização LGPD & Sync Central)',
           passed:
+            clinicUnsignedDenyRes.status === 401 &&
+            clinicLinksRes.ok &&
+            Boolean(signedClinicKey) &&
             clinicGetRes.ok &&
             allScopedToCnes &&
+            clinicPiiMinimized &&
             clinicPropRes.ok &&
             clinicMsgRes.ok &&
             syncedClinicJ?.statusClinica === 'REAGENDAMENTO_SOLICITADO' &&
             syncedClinicJ?.propostaPendente?.novaData === '2026-12-19' &&
             (syncedClinicJ?.comunicacaoAgendamento?.length || 0) >= 2,
-          detail: `CNES ${targetCnes} isolado · Central recebeu proposta ${syncedClinicJ?.propostaPendente?.novaData || '-'} ${syncedClinicJ?.propostaPendente?.novaHora || ''} + ${syncedClinicJ?.comunicacaoAgendamento?.length || 0} mensagens`,
+          detail: `CNES ${targetCnes} bloqueado sem chave (HTTP ${clinicUnsignedDenyRes.status}) · Acesso 1-clique com X-Clinic-Key OK · CPF/CNS/WhatsApp omitidos (LGPD) · Central recebeu proposta ${syncedClinicJ?.propostaPendente?.novaData || '-'} ${syncedClinicJ?.propostaPendente?.novaHora || ''} + ${syncedClinicJ?.comunicacaoAgendamento?.length || 0} mensagens`,
         });
 
         // S8-04: Conflict-safe merge: stale operator push NEVER overwrites newer patient/clinic phone responses

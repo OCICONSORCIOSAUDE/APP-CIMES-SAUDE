@@ -44,10 +44,37 @@ export const ROLE_ALLOWED_TABS: Record<OperatorRole, OperatorTabId[]> = {
   AUDITOR_LGPD: ['lgpd', 'sla', 'financeiro', 'apac'],
 };
 
-// STRICTLY IN-MEMORY Bearer token (never persisted in localStorage or sessionStorage)
+// STRICTLY IN-MEMORY Bearer token & signed clinic keys (never persisted in localStorage or sessionStorage)
 let memoryBearerToken: string | null = null;
 let memoryOperatorUser: OperatorSessionUser | null = null;
+const clinicPortalKeys = new Map<string, string>();
 const authListeners = new Set<() => void>();
+
+function normalizeCnesKey(cnes: string): string {
+  const digits = String(cnes || '').replace(/\D/g, '').slice(0, 7);
+  return digits ? digits.padStart(7, '0') : '';
+}
+
+export function setClinicPortalKey(cnes: string, key: string): void {
+  const clean = normalizeCnesKey(cnes);
+  const trimmed = String(key || '').trim();
+  if (clean && trimmed) {
+    clinicPortalKeys.set(clean, trimmed);
+  }
+}
+
+export function getClinicPortalKey(cnes: string): string | null {
+  const clean = normalizeCnesKey(cnes);
+  if (!clean) return null;
+  return clinicPortalKeys.get(clean) || null;
+}
+
+export function appendClinicKeyToUrl(url: string, cnes: string): string {
+  const key = getClinicPortalKey(cnes);
+  if (!key || url.includes('&k=') || url.includes('?k=')) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}k=${encodeURIComponent(key)}`;
+}
 
 function notifyAuthListeners(): void {
   authListeners.forEach((fn) => {
@@ -83,6 +110,7 @@ export function setAuthSession(token: string, user: OperatorSessionUser): void {
 export function clearAuthSession(): void {
   memoryBearerToken = null;
   memoryOperatorUser = null;
+  clinicPortalKeys.clear();
   notifyAuthListeners();
 }
 
@@ -92,6 +120,30 @@ export function getAuthHeaders(extra?: Record<string, string>): Record<string, s
     headers.Authorization = `Bearer ${memoryBearerToken}`;
   }
   return headers;
+}
+
+export async function fetchSignedClinicKeys(extraCnesList?: string[]): Promise<void> {
+  if (!memoryBearerToken) return;
+  try {
+    const cleanList = (extraCnesList || [])
+      .map((c) => normalizeCnesKey(c))
+      .filter(Boolean);
+    const query = cleanList.length > 0 ? `?cnes=${encodeURIComponent(cleanList.join(','))}` : '';
+    const res = await fetch(`/api/portal/clinica-links${query}`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: getAuthHeaders({ Accept: 'application/json' }),
+    });
+    if (!res.ok) return;
+    const data = (await res.json()) as { ok?: boolean; keys?: Record<string, string> };
+    if (data?.ok && data.keys && typeof data.keys === 'object') {
+      Object.entries(data.keys).forEach(([cnes, key]) => {
+        setClinicPortalKey(cnes, key);
+      });
+    }
+  } catch {
+    // non-fatal; clinic links still work in operator preview
+  }
 }
 
 function isJsonResponse(res: Response): boolean {

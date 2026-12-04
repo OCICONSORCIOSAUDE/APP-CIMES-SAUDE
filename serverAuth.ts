@@ -62,6 +62,42 @@ const USERNAME_RE = /^[a-z0-9._-]{3,40}$/;
 const SESSION_SIGNING_SECRET =
   (process.env.CIMES_SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
 
+function getClinicSigningSecret(): string {
+  return (
+    (process.env.CIMES_SESSION_SECRET || '').trim() ||
+    (process.env.CIMES_ADMIN_PASSCODE || '').trim() ||
+    SESSION_SIGNING_SECRET
+  );
+}
+
+export function signClinicPortalKey(cnes: string): string {
+  const cleanCnes = String(cnes || '').replace(/\D/g, '').slice(0, 7).padStart(7, '0');
+  return crypto
+    .createHmac('sha256', getClinicSigningSecret())
+    .update(`clinic-portal-v1:${cleanCnes}`)
+    .digest('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '')
+    .slice(0, 24);
+}
+
+export function verifyClinicPortalAccess(req: Request, cleanCnes: string): boolean {
+  // 1. Authenticated central operator always has access (zero friction when switching views)
+  const operatorToken = extractBearerToken(req);
+  if (verifySessionToken(operatorToken)) return true;
+
+  // 2. Clinic magic-link signed key via header (X-Clinic-Key) or query param (?k=)
+  const headerKey =
+    typeof req.headers['x-clinic-key'] === 'string' ? req.headers['x-clinic-key'].trim() : '';
+  const queryKey = typeof req.query.k === 'string' ? req.query.k.trim() : '';
+  const provided = headerKey || queryKey;
+  if (!provided || provided.length > 64) return false;
+
+  const expected = signClinicPortalKey(cleanCnes);
+  return constantTimeStringEqual(provided, expected);
+}
+
 const revokedJtis = new Set<string>();
 const authAttemptsByIp = new Map<string, { count: number; resetAt: number }>();
 
@@ -256,6 +292,25 @@ export function requireAdminRole(req: Request, res: Response, next: NextFunction
     res.status(403).json({
       ok: false,
       error: 'Ação restrita ao perfil Administrador / Gestor CIMES.',
+    });
+    return;
+  }
+  next();
+}
+
+export function requireWriteRole(req: Request, res: Response, next: NextFunction): void {
+  const operator = (req as AuthenticatedRequest).operator;
+  if (!operator) {
+    res.status(401).json({
+      ok: false,
+      error: 'Sessão de operador necessária.',
+    });
+    return;
+  }
+  if (operator.role === 'AUDITOR_LGPD') {
+    res.status(403).json({
+      ok: false,
+      error: 'Perfil Auditoria LGPD possui acesso somente leitura à base operacional.',
     });
     return;
   }

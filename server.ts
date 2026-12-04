@@ -14,7 +14,13 @@ import type {
   PrestadorCNES,
   SchedulingMessage,
 } from './src/types/cimes.ts';
-import { registerAuthRoutes, requireOperatorAuth } from './serverAuth.ts';
+import {
+  registerAuthRoutes,
+  requireOperatorAuth,
+  requireWriteRole,
+  signClinicPortalKey,
+  verifyClinicPortalAccess,
+} from './serverAuth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -85,6 +91,21 @@ function buildSanitizedPatientView(
           municipio: prest.municipio,
         }
       : undefined,
+  };
+}
+
+// LGPD Minimization for Clinic Portal: keeps patient name/schedule/messages for reception,
+// strips document & personal contact PII (CPF, CNS, nomeMae, dataNascimento, whatsapp, enderecoTfd)
+function sanitizeJourneyForClinicPortal(j: JornadaOCI): JornadaOCI {
+  return {
+    ...j,
+    cpf: '',
+    cns: '',
+    nomeMae: '',
+    dataNascimento: '',
+    whatsapp: '',
+    telefoneRecado: '',
+    enderecoTfd: '',
   };
 }
 
@@ -302,7 +323,7 @@ async function startServer() {
     });
   });
 
-  app.put('/api/sync/state', requireOperatorAuth, (req: Request, res: Response) => {
+  app.put('/api/sync/state', requireOperatorAuth, requireWriteRole, (req: Request, res: Response) => {
     const incoming = req.body?.state as CimesState | undefined;
     if (
       !incoming ||
@@ -470,11 +491,39 @@ async function startServer() {
     });
   });
 
-  // Scoped Clinic Portal lookup (returns ONLY that CNES prestador + its own journeys)
+  // Operator-only helper returning deterministic signed magic-link keys per CNES (zero friction)
+  app.get('/api/portal/clinica-links', requireOperatorAuth, (req: Request, res: Response) => {
+    const keys: Record<string, string> = {};
+    for (const p of runtimeStore.state.prestadores || []) {
+      const clean = normalizeCnesServer(p.cnes);
+      if (clean) keys[clean] = signClinicPortalKey(clean);
+    }
+    if (typeof req.query.cnes === 'string' && req.query.cnes.trim()) {
+      req.query.cnes
+        .split(',')
+        .slice(0, 50)
+        .forEach((raw) => {
+          const clean = normalizeCnesServer(raw);
+          if (clean) keys[clean] = signClinicPortalKey(clean);
+        });
+    }
+    return res.json({ ok: true, keys });
+  });
+
+  // Scoped Clinic Portal lookup (requires Operator session OR signed magic-link key; LGPD minimized)
   app.get('/api/portal/clinica/:cnes', (req: Request, res: Response) => {
     const cleanCnes = normalizeCnesServer(req.params.cnes);
     if (!cleanCnes) {
       return res.status(400).json({ ok: false, version: runtimeStore.version, error: 'CNES inválido.' });
+    }
+    if (!verifyClinicPortalAccess(req, cleanCnes)) {
+      return res.status(401).json({
+        ok: false,
+        version: runtimeStore.version,
+        updatedAt: runtimeStore.updatedAt,
+        error:
+          'Link de acesso da clínica ausente ou inválido. Solicite o link atualizado à Central CIMES.',
+      });
     }
     const prestador = runtimeStore.state.prestadores.find(
       (p) => normalizeCnesServer(p.cnes) === cleanCnes
@@ -487,9 +536,9 @@ async function startServer() {
         error: `CNES ${cleanCnes} não localizado na Rede Credenciada CIMES.`,
       });
     }
-    const jornadas = runtimeStore.state.jornadas.filter(
-      (j) => normalizeCnesServer(j.cnes) === cleanCnes
-    );
+    const jornadas = runtimeStore.state.jornadas
+      .filter((j) => normalizeCnesServer(j.cnes) === cleanCnes)
+      .map(sanitizeJourneyForClinicPortal);
     return res.json({
       ok: true,
       version: runtimeStore.version,
@@ -504,6 +553,15 @@ async function startServer() {
     const cleanCnes = normalizeCnesServer(req.params.cnes);
     if (!cleanCnes) {
       return res.status(400).json({ ok: false, version: runtimeStore.version, error: 'CNES inválido.' });
+    }
+    if (!verifyClinicPortalAccess(req, cleanCnes)) {
+      return res.status(401).json({
+        ok: false,
+        version: runtimeStore.version,
+        updatedAt: runtimeStore.updatedAt,
+        error:
+          'Link de acesso da clínica ausente ou inválido. Solicite o link atualizado à Central CIMES.',
+      });
     }
     const prestador = runtimeStore.state.prestadores.find(
       (p) => normalizeCnesServer(p.cnes) === cleanCnes
@@ -915,9 +973,9 @@ async function startServer() {
     const updatedPrest = runtimeStore.state.prestadores.find(
       (p) => normalizeCnesServer(p.cnes) === cleanCnes
     );
-    const updatedJornadas = runtimeStore.state.jornadas.filter(
-      (j) => normalizeCnesServer(j.cnes) === cleanCnes
-    );
+    const updatedJornadas = runtimeStore.state.jornadas
+      .filter((j) => normalizeCnesServer(j.cnes) === cleanCnes)
+      .map(sanitizeJourneyForClinicPortal);
     return res.json({
       ok: true,
       version: runtimeStore.version,
@@ -1107,7 +1165,7 @@ async function startServer() {
   });
 
   // 4. Server-side AI Smart Patient Reminder (Zero CID / LGPD Minimized) using gemini-4-hydrogen
-  app.post('/api/ai/smart-patient-reminder', requireOperatorAuth, async (req: Request, res: Response) => {
+  app.post('/api/ai/smart-patient-reminder', requireOperatorAuth, requireWriteRole, async (req: Request, res: Response) => {
     try {
       const body = req.body || {};
       const protocolId = normalizeProtocolServer(body.protocolId);
@@ -1358,7 +1416,7 @@ async function startServer() {
    * for a patient journey based on occupancy/free slots, average report delivery time,
    * and geographic proximity (strictly LGPD-minimized, Zero CID).
    */
-  app.post('/api/ai/cnes-allocation', requireOperatorAuth, async (req: Request, res: Response) => {
+  app.post('/api/ai/cnes-allocation', requireOperatorAuth, requireWriteRole, async (req: Request, res: Response) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       const rawTarget = (body.target || {}) as Record<string, unknown>;
